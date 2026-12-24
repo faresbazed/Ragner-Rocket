@@ -129,7 +129,7 @@ public final class RocketService extends VpnService {
                 // underlying network when the default routes enter the VPN.
                 Builder builder = new Builder().setSession("Ragnar-Rocket").setMtu(1400)
                     .addAddress("172.29.233.1", 30).addAddress("fdfe:7261:676e:6172::1", 126)
-                    .addRoute("0.0.0.0", 0).addRoute("::", 0).addDnsServer("172.29.233.2")
+                    .addRoute("0.0.0.0", 0).addRoute("::", 0).addDnsServer("198.19.0.1")
                     .addDisallowedApplication(getPackageName());
                 if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false);
                 try (ParcelFileDescriptor device = builder.establish()) {

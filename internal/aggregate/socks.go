@@ -1,4 +1,4 @@
-// Package aggregate distributes SOCKS5 TCP connections over independent lanes.
+// Package aggregate distributes SOCKS5 streams and UDP associations over independent lanes.
 package aggregate
 
 import (
@@ -34,7 +34,9 @@ type Server struct {
 	Sessions []string // legacy CLI
 	Lanes    []Dial
 	// LiveLanes snapshots ready sessions for a new connection only.
-	LiveLanes        func() []Dial
+	LiveLanes func() []Dial
+	// UDPLanes is nil for TCP-only profiles and fixed forwarders.
+	UDPLanes         func() []UDPLane
 	next             atomic.Uint64
 	active, down, up atomic.Int64
 }
@@ -66,7 +68,7 @@ func (s *Server) serve(ctx context.Context, ln net.Listener, target string) erro
 			lanes = append(lanes, SOCKS(Direct, addr, "", ""))
 		}
 	}
-	if len(lanes) == 0 && s.LiveLanes == nil {
+	if len(lanes) == 0 && s.LiveLanes == nil && s.UDPLanes == nil {
 		return errors.New("no sessions configured")
 	}
 	var wg sync.WaitGroup
@@ -104,19 +106,32 @@ func (s *Server) handle(ctx context.Context, c net.Conn, lanes []Dial, target st
 	if target == "" {
 		c.SetDeadline(time.Now().Add(12 * time.Second))
 		var err error
-		addr, err = request(c)
+		var command byte
+		command, addr, err = request(c)
 		if err != nil {
+			return
+		}
+		if command == 3 {
+			if s.UDPLanes == nil {
+				reply(c, 7)
+				return
+			}
+			s.associate(ctx, c, addr)
+			return
+		}
+		if _, port, _ := net.SplitHostPort(addr); port == "853" {
+			reply(c, 2)
 			return
 		}
 	}
 	if s.LiveLanes != nil {
 		lanes = s.LiveLanes()
-		if len(lanes) == 0 {
-			if target == "" {
-				reply(c, 5)
-			}
-			return
+	}
+	if len(lanes) == 0 {
+		if target == "" {
+			reply(c, 5)
 		}
+		return
 	}
 	// Increment once per application stream, even when other goroutines
 	// are failing over concurrently; never retry after forwarding bytes.
@@ -194,43 +209,44 @@ func reply(c net.Conn, code byte) error {
 
 var invalid = errors.New("invalid SOCKS5 exchange")
 
-func request(c net.Conn) (string, error) {
+func request(c net.Conn) (byte, string, error) {
 	var h [4]byte
 	if _, err := io.ReadFull(c, h[:2]); err != nil || h[0] != 5 {
-		return "", invalid
+		return 0, "", invalid
 	}
 	methods := make([]byte, h[1])
 	if _, err := io.ReadFull(c, methods); err != nil {
-		return "", err
+		return 0, "", err
 	}
 	if !bytes.Contains(methods, []byte{0}) {
 		c.Write([]byte{5, 255})
-		return "", invalid
+		return 0, "", invalid
 	}
 	if _, err := c.Write([]byte{5, 0}); err != nil {
-		return "", err
+		return 0, "", err
 	}
 	if _, err := io.ReadFull(c, h[:]); err != nil || h[0] != 5 || h[2] != 0 {
-		return "", invalid
+		return 0, "", invalid
 	}
-	if h[1] != 1 {
+	if h[1] != 1 && h[1] != 3 {
 		reply(c, 7)
-		return "", invalid
+		return 0, "", invalid
 	}
+	command := h[1]
 	host, err := address(c, h[3])
 	if err != nil {
 		reply(c, 8)
-		return "", err
+		return 0, "", err
 	}
 	if _, err := io.ReadFull(c, h[:2]); err != nil {
-		return "", err
+		return 0, "", err
 	}
 	port := binary.BigEndian.Uint16(h[:])
-	if port == 0 || host == "" || strings.ContainsAny(host, "\r\n\x00") {
+	if (command == 1 && port == 0) || host == "" || strings.ContainsAny(host, "\r\n\x00") {
 		reply(c, 8)
-		return "", invalid
+		return 0, "", invalid
 	}
-	return net.JoinHostPort(host, strconv.Itoa(int(port))), nil
+	return command, net.JoinHostPort(host, strconv.Itoa(int(port))), nil
 }
 func address(r io.Reader, t byte) (string, error) {
 	n := 0

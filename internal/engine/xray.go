@@ -65,7 +65,7 @@ func parseLink(link string) (peer, error) {
 		return parseVMess(encoded)
 	}
 	u, err := url.Parse(link)
-	if err != nil || u.User == nil || u.User.Username() == "" {
+	if err != nil || (u.User == nil && u.Scheme != "socks") || (u.User != nil && u.User.Username() == "") {
 		return peer{}, badLink
 	}
 	q, err := url.ParseQuery(u.RawQuery)
@@ -413,7 +413,7 @@ func (p peer) stream() dict {
 // config builds the Xray outbound that sends this link's traffic to target.
 // target is the local relay for chained profiles, or the server itself when the
 // transport needs UDP and cannot cross the TCP relay.
-func (p peer) config(port int, target string) []byte {
+func (p peer) config(port int, target string, allowUDP bool) []byte {
 	host, portText, err := net.SplitHostPort(target)
 	remote := 0
 	if err == nil {
@@ -424,7 +424,7 @@ func (p peer) config(port int, target string) []byte {
 		settings[k] = v
 	}
 	out := dict{"protocol": p.protocol, "settings": settings, "streamSettings": p.stream()}
-	c := dict{"log": dict{"loglevel": "none"}, "inbounds": []dict{{"listen": "127.0.0.1", "port": port, "protocol": "socks", "settings": dict{"auth": "noauth", "udp": false}}}, "outbounds": []dict{out}}
+	c := dict{"log": dict{"loglevel": "none"}, "inbounds": []dict{{"listen": "127.0.0.1", "port": port, "protocol": "socks", "settings": dict{"auth": "noauth", "udp": allowUDP, "ip": "127.0.0.1"}}}, "outbounds": []dict{out}}
 	b, _ := json.Marshal(c)
 	return b
 }

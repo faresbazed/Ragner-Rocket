@@ -1,4 +1,4 @@
-// Package engine starts the transports for one local, TCP-only SOCKS5 proxy.
+// Package engine starts the transports for one local SOCKS5 proxy.
 package engine
 
 import (
@@ -114,6 +114,26 @@ type plan struct {
 	resolvers            []resolver
 	certificate          []byte
 	peer                 peer
+}
+
+// UDP depends on the entire path. Even an inner Xray cannot turn an
+// SSH or DNS profile into a UDP-capable session. Native SOCKS and
+// Shadowsocks datagrams also cannot traverse a TCP-only forwarder.
+func (q plan) allowsUDP() bool {
+	switch q.Mode {
+	case "local":
+		return q.proxy == nil
+	case "xray":
+		switch q.peer.protocol {
+		case "http":
+			return false
+		case "socks", "shadowsocks":
+			return q.proxy == nil && q.peer.settings["plugin"] == nil
+		case "vless", "vmess", "trojan":
+			return true
+		}
+	}
+	return false
 }
 
 func prepare(p Profile) (plan, error) {
@@ -294,6 +314,9 @@ func Start(ctx context.Context, p Profile) (*Run, error) {
 		return nil, err
 	}
 	r.server.LiveLanes = r.liveLanes
+	if q.allowsUDP() {
+		r.server.UDPLanes = r.liveUDPLanes
+	}
 	r.watch(func() { r.server.ServeContext(r.ctx, ln) })
 	return r, nil
 }
@@ -302,6 +325,9 @@ func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string)
 	dial := aggregate.Dial(aggregate.Direct)
 	if q.Mode == "local" {
 		r.health = socksProbe(q.Endpoints[i])
+		if q.allowsUDP() {
+			r.udpEndpoint = q.Endpoints[i]
+		}
 		if err := r.health(ctx); err != nil {
 			return nil, errors.New("local SOCKS5 endpoint unavailable")
 		}
@@ -347,13 +373,14 @@ func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string)
 		dial = withProxy(dial, q.proxy)
 	}
 	if q.xray {
-		// Chained lanes (proxy, SSH, DNS tunnel) carry TCP only, so Xray dials a
-		// local relay that this lane forwards through the chain. A direct UDP
-		// transport such as KCP has to reach the server itself.
+		// KCP, SOCKS5 and Shadowsocks can require a native UDP socket to
+		// the server. Keep TCP forwarders for the other transports and for
+		// chains, which must never send packets around the upstream hop.
 		target := net.JoinHostPort(q.peer.host, strconv.Itoa(q.peer.port))
 		var e error
 		relay := target
-		if !q.peer.udp {
+		nativeUDP := q.peer.udp || q.allowsUDP() && (q.peer.protocol == "socks" || q.peer.protocol == "shadowsocks")
+		if !nativeUDP {
 			ln, err := listen(0)
 			if err != nil {
 				return nil, errors.New("cannot reserve an Xray relay port")
@@ -362,13 +389,16 @@ func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string)
 			relay = local(ln.Addr().(*net.TCPAddr).Port)
 		}
 		endpoint, e = r.launch(ctx, "xray", func(port int) ([]string, []byte) {
-			return []string{"run", "-format", "json", "-c", "stdin:"}, q.peer.config(port, relay)
+			return []string{"run", "-format", "json", "-c", "stdin:"}, q.peer.config(port, relay, q.allowsUDP())
 		}, true)
 		if e != nil {
 			return nil, e
 		}
 		if r.health == nil {
 			r.health = socksProbe(endpoint)
+		}
+		if q.allowsUDP() {
+			r.udpEndpoint = endpoint
 		}
 		viaXray := aggregate.SOCKS(aggregate.Direct, endpoint, "", "")
 		r.ping = xrayProbe(viaXray)

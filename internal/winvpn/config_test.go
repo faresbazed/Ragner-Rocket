@@ -16,7 +16,7 @@ import (
 func TestBootstrapAndConfig(t *testing.T) {
 	vmess := "vmess://" + base64.StdEncoding.EncodeToString([]byte(`{"add":"vmess.example.com","id":"private"}`)) + "#alice@private"
 	for _, mode := range []string{"xray", "ssh", "tls", "ws", "slowdns", "slowdns-xray", "slipstream", "slipstream-ssh", "slipstream-xray"} {
-		cfg, err := settings("/app/Ragnar-Rocket.exe", "/app/engines", 1080, mode, "dns.example.com:53, 127.0.0.1, Backup.example.org:5353", "https://alice:private@proxy.example.com:1080", vmess, "vless://private@x.example.com:443?type=ws#private")
+		cfg, err := settings("/app/Ragnar-Rocket.exe", "/app/engines", 1080, mode, "dns.example.com:53, 127.0.0.1, Backup.example.org:5353", mode == "xray", "https://alice:private@proxy.example.com:1080", vmess, "vless://private@x.example.com:443?type=ws#private")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -58,7 +58,7 @@ func TestStartupFragments(t *testing.T) {
 }
 
 func TestTransportPaths(t *testing.T) {
-	cfg, err := settings("C:\\Downloads (2)\\Ragnar-Rocket.exe", "/app", 1080, "slowdns-xray", "9.9.9.9:53", "vless://private@x.example.com:443")
+	cfg, err := settings("C:\\Downloads (2)\\Ragnar-Rocket.exe", "/app", 1080, "slowdns-xray", "9.9.9.9:53", false, "vless://private@x.example.com:443")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestSingBoxStartup(t *testing.T) {
 	if binary == "" {
 		t.Skip("set RAGNAR_SINGBOX_CHECK to test a native sing-box executable")
 	}
-	cfg, err := settings("/app/rocket.exe", "/app", 1080, "xray", "", "trojan://private@host.example.com:443")
+	cfg, err := settings("/app/rocket.exe", "/app", 1080, "xray", "", true, "trojan://private@host.example.com:443")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,5 +123,48 @@ func TestSingBoxStartup(t *testing.T) {
 		<-done
 	case err := <-done:
 		t.Fatalf("sing-box did not reach startup: %v", err)
+	}
+}
+
+// The same Xray mode can have an outbound that only carries TCP. Only
+// the engine knows whether the profile supports application datagrams.
+func TestVPNDatagramPolicy(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		cfg, err := settings("/app/rocket.exe", "/app", 1080, "xray", "", allow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct {
+			Route struct {
+				Final string
+				Rules []struct {
+					Port                      int
+					CIDR                      string `json:"ip_cidr"`
+					Network, Action, Outbound string
+				}
+			}
+			Outbounds []struct {
+				Tag, Type, Network, Version string
+				UDPOverTCP                  bool `json:"udp_over_tcp"`
+			}
+		}
+		if err := json.Unmarshal(cfg, &got); err != nil {
+			t.Fatal(err)
+		}
+		rules := got.Route.Rules
+		if len(rules) < 4 || rules[0].Outbound != "transport" || rules[1].Port != 853 || rules[1].Action != "reject" || rules[1].Network != "" || rules[2].Port != 53 || rules[2].Action != "hijack-dns" || rules[3].CIDR != "198.19.0.0/16" || rules[3].Action != "hijack-dns" {
+			t.Fatalf("unexpected DNS routing: %+v", rules)
+		}
+		socks := got.Outbounds[0]
+		if got.Route.Final != "rocket" || socks.Tag != "rocket" || socks.Type != "socks" || socks.Version != "5" || socks.UDPOverTCP {
+			t.Fatalf("expected SOCKS5 session pool: %+v", got)
+		}
+		if allow {
+			if socks.Network != "" || len(rules) != 4 {
+				t.Fatal("UDP-capable session cannot receive datagrams")
+			}
+		} else if socks.Network != "tcp" || len(rules) != 5 || rules[4].Network != "udp" || rules[4].Action != "reject" {
+			t.Fatal("TCP-only session would receive datagrams")
+		}
 	}
 }

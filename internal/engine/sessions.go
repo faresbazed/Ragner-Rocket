@@ -41,6 +41,7 @@ type Run struct {
 type laneRun struct {
 	*scope
 	health, ping probe
+	udpEndpoint  string
 }
 
 // A session retains its identity and counters across attempts. Only the
@@ -52,12 +53,14 @@ type session struct {
 	state            string
 	pingMs           *int64
 	current          aggregate.Dial
+	udp              *aggregate.UDPLane
 	manual           chan struct{}
 	up, down, active atomic.Int64
 }
 
 type Stats struct {
 	aggregate.Stats
+	UDPEnabled   bool        `json:"udpEnabled"`
 	Lanes        []LaneStats `json:"lanes"`
 	Online       int         `json:"online"`
 	Reconnecting int         `json:"reconnecting"`
@@ -74,7 +77,7 @@ type LaneStats struct {
 }
 
 func (r *Run) Stats() Stats {
-	st := Stats{AutoPing: r.autoPing.Load(), Lanes: make([]LaneStats, 0, len(r.lanes))}
+	st := Stats{UDPEnabled: r.UDPEnabled(), AutoPing: r.autoPing.Load(), Lanes: make([]LaneStats, 0, len(r.lanes))}
 	st.Running = r.ctx.Err() == nil
 	for _, s := range r.lanes {
 		s.mu.Lock()
@@ -103,6 +106,19 @@ func (r *Run) liveLanes() []aggregate.Dial {
 		s.mu.Lock()
 		if s.current != nil {
 			live = append(live, s.current)
+		}
+		s.mu.Unlock()
+	}
+	return live
+}
+
+func (r *Run) UDPEnabled() bool { return r.server.UDPLanes != nil }
+func (r *Run) liveUDPLanes() []aggregate.UDPLane {
+	live := make([]aggregate.UDPLane, 0, len(r.lanes))
+	for _, s := range r.lanes {
+		s.mu.Lock()
+		if s.udp != nil {
+			live = append(live, *s.udp)
 		}
 		s.mu.Unlock()
 	}
@@ -198,17 +214,21 @@ func (r *Run) startSessions(q plan, certPath string) error {
 	return r.ctx.Err()
 }
 
-func (s *session) publish(state string, dial aggregate.Dial) {
+func (s *session) publish(state string, dial aggregate.Dial, lane *laneRun) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.state, s.current, s.pingMs = state, dial, nil
+	s.udp = nil
+	if lane != nil && lane.udpEndpoint != "" {
+		s.udp = &aggregate.UDPLane{Lifetime: lane.ctx, Endpoint: lane.udpEndpoint, Up: &s.up, Down: &s.down, Active: &s.active}
+	}
 	select {
 	case <-s.manual:
 	default:
 	}
 }
 func (s *session) supervise(r *Run, q plan, certPath string, first chan<- error, signalReady func()) {
-	defer s.publish("stopped", nil)
+	defer s.publish("stopped", nil, nil)
 	backoff := time.Second
 	for r.ctx.Err() == nil {
 		lane := &laneRun{scope: newScope(r.ctx)}
@@ -219,13 +239,13 @@ func (s *session) supervise(r *Run, q plan, certPath string, first chan<- error,
 		}
 		cancel()
 		if err == nil {
-			s.publish("online", s.track(lane.ctx, dial))
+			s.publish("online", s.track(lane.ctx, dial), lane)
 			signalReady()
 			if r.autoPing.Load() {
 				s.queuePing()
 			}
 		} else {
-			s.publish("reconnecting", nil)
+			s.publish("reconnecting", nil, nil)
 		}
 		if first != nil {
 			if err != nil {
@@ -237,7 +257,7 @@ func (s *session) supervise(r *Run, q plan, certPath string, first chan<- error,
 		if err == nil {
 			started := time.Now()
 			s.monitor(r, lane)
-			s.publish("reconnecting", nil)
+			s.publish("reconnecting", nil, nil)
 			if time.Since(started) >= time.Minute {
 				backoff = time.Second
 			}

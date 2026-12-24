@@ -792,6 +792,14 @@ details[open] .block {
   margin: 0;
   accent-color: var(--accent);
 }
+#udpHint {
+  margin: 9px 0 14px;
+  line-height: 1.5;
+  color: #c3d9fa;
+}
+#udpHint.limited {
+  color: #ffcf7c;
+}
 #sessionStatus {
   margin: -6px 0 0;
   color: #c3d9fa;

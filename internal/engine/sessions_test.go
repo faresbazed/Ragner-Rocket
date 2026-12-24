@@ -46,7 +46,7 @@ func TestSessionPingAndHealth(t *testing.T) {
 		var hits [2]int
 		for i := range 2 {
 			slot := &session{id: i + 1, manual: make(chan struct{}, 1)}
-			slot.publish("online", aggregate.Direct)
+			slot.publish("online", aggregate.Direct, nil)
 			r.lanes = append(r.lanes, slot)
 			lane := &laneRun{scope: newScope(r.ctx), health: func(ctx context.Context) error {
 				if i == 0 {
@@ -61,7 +61,7 @@ func TestSessionPingAndHealth(t *testing.T) {
 				}
 				return nil
 			}}
-			r.wg.Go(func() { slot.monitor(r, lane); lane.Close(); slot.publish("reconnecting", nil) })
+			r.wg.Go(func() { slot.monitor(r, lane); lane.Close(); slot.publish("reconnecting", nil, nil) })
 		}
 		if r.Ping(3) == nil || r.Ping(-1) == nil {
 			t.Fatal("invalid session accepted")
@@ -137,7 +137,7 @@ func TestRetiredSessionUnblocksIdleClient(t *testing.T) {
 	defer retire()
 	a, b := net.Pipe()
 	defer b.Close()
-	slot.publish("online", slot.track(lifetime, func(context.Context, string) (net.Conn, error) { return a, nil }))
+	slot.publish("online", slot.track(lifetime, func(context.Context, string) (net.Conn, error) { return a, nil }), nil)
 	r.server.LiveLanes = r.liveLanes
 	r.watch(func() { r.server.ServeContext(r.ctx, ln) })
 	client := dial(t, portOf(ln), "example.invalid:443")
@@ -148,7 +148,7 @@ func TestRetiredSessionUnblocksIdleClient(t *testing.T) {
 	if r.Stats().Active != 1 {
 		t.Fatal("application stream closed prematurely")
 	}
-	slot.publish("reconnecting", nil)
+	slot.publish("reconnecting", nil, nil)
 	retire()
 	until := time.Now().Add(2 * time.Second)
 	for r.Stats().Active != 0 && time.Now().Before(until) {

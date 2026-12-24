@@ -1,4 +1,4 @@
-// Package winvpn routes Windows TCP traffic and DNS to Ragnar-Rocket's local SOCKS listener.
+// Package winvpn routes Windows VPN traffic to Ragnar-Rocket's local SOCKS listener.
 package winvpn
 
 import (
@@ -50,7 +50,7 @@ func hostname(endpoint string) string {
 
 type object = map[string]any
 
-func settings(executable, dir string, socksPort int, mode, resolver string, upstream ...string) ([]byte, error) {
+func settings(executable, dir string, socksPort int, mode, resolver string, allowUDP bool, upstream ...string) ([]byte, error) {
 	if socksPort < 1 || socksPort > 65535 {
 		return nil, errors.New("invalid local proxy port")
 	}
@@ -82,8 +82,17 @@ func settings(executable, dir string, socksPort int, mode, resolver string, upst
 	// send tunnel packets to a recursive resolver on UDP port 53.
 	rules := []object{
 		{"process_path_regex": programs, "action": "route", "outbound": "transport"},
+		// Reject DoT and DoQ even within the virtual DNS range. Match port
+		// and destination separately so hardcoded resolvers also use DoH.
+		{"port": 853, "action": "reject"},
 		{"port": 53, "action": "hijack-dns"},
-		{"network": "udp", "action": "reject"},
+		{"ip_cidr": "198.19.0.0/16", "action": "hijack-dns"},
+	}
+	// SOCKS5 supports both networks by default using UDP ASSOCIATE.
+	rocket := object{"tag": "rocket", "type": "socks", "server": "127.0.0.1", "server_port": socksPort, "version": "5"}
+	if !allowUDP {
+		rules = append(rules, object{"network": "udp", "action": "reject"})
+		rocket["network"] = "tcp"
 	}
 	doh := object{"type": "https", "tag": "tunneled", "server": "1.1.1.1", "tls": object{"enabled": true, "server_name": "cloudflare-dns.com"}, "detour": "rocket"}
 	servers := []object{doh}
@@ -105,7 +114,7 @@ func settings(executable, dir string, socksPort int, mode, resolver string, upst
 		"log":       object{"level": "info", "timestamp": false},
 		"dns":       dns,
 		"inbounds":  []object{{"type": "tun", "interface_name": "Ragnar-Rocket", "address": []string{"172.29.233.1/30", "fdfe:7261:676e:6172::1/126"}, "mtu": 1400, "stack": "gvisor", "auto_route": true, "strict_route": true}},
-		"outbounds": []object{{"tag": "rocket", "type": "socks", "server": "127.0.0.1", "server_port": socksPort, "version": "5", "network": "tcp"}, {"tag": "transport", "type": "direct"}},
+		"outbounds": []object{rocket, {"tag": "transport", "type": "direct"}},
 		"route":     object{"auto_detect_interface": true, "find_process": true, "default_domain_resolver": "tunneled", "rules": rules, "final": "rocket"},
 	})
 }

@@ -62,6 +62,11 @@ func device(t *testing.T) (int, *stack.Stack) {
 }
 
 func TestPacketRouting(t *testing.T) {
+	t.Run("tcp-only", func(t *testing.T) { checkPacketRouting(t, false) })
+	t.Run("with-udp", func(t *testing.T) { checkPacketRouting(t, true) })
+}
+
+func checkPacketRouting(t *testing.T, allowUDP bool) {
 	query := []byte{0xca, 0xfe, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 4, 't', 'e', 's', 't', 0, 0, 1, 0, 1}
 	answer := bytes.Clone(query)
 	answer[2], answer[3] = 0x81, 0x83 // NXDOMAIN
@@ -98,7 +103,7 @@ func TestPacketRouting(t *testing.T) {
 	go func() { defer close(stopped); srv.ServeContext(ctx, listener) }()
 	t.Cleanup(func() { cancel(); <-stopped })
 	fd, phone := device(t)
-	adapter, e := start(fd, listener.Addr().(*net.TCPAddr).Port, func(dial aggregate.Dial) *resolver {
+	adapter, e := start(fd, listener.Addr().(*net.TCPAddr).Port, allowUDP, func(dial aggregate.Dial) *resolver {
 		r := newResolver(dial)
 		roots := fixture.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
 		r.client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: roots, ServerName: "example.com"}
@@ -127,30 +132,37 @@ func TestPacketRouting(t *testing.T) {
 		}
 		c.Close()
 	}
-	dns := tcpip.FullAddress{Addr: address("172.29.233.2"), Port: 53}
-	u, e := gonet.DialUDP(phone, nil, &dns, ipv4.ProtocolNumber)
-	if e != nil {
-		t.Fatal(e)
-	}
-	u.SetDeadline(deadline)
-	if _, e = u.Write(query); e != nil {
-		t.Fatal(e)
-	}
-	got := make([]byte, mtu)
-	if n, e := u.Read(got); e != nil || !bytes.Equal(got[:n], answer) {
-		t.Fatalf("UDP DNS %x: %v", got[:n], e)
-	}
-	u.Close()
-	tcpDNS, e := gonet.DialContextTCP(ctx, phone, dns, ipv4.ProtocolNumber)
-	if e != nil {
-		t.Fatal(e)
-	}
-	tcpDNS.SetDeadline(deadline)
-	if _, e = tcpDNS.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(query))), query...)); e != nil {
-		t.Fatal(e)
-	}
-	if _, e = io.ReadFull(tcpDNS, got[:len(answer)+2]); e != nil || int(binary.BigEndian.Uint16(got)) != len(answer) || !bytes.Equal(got[2:len(answer)+2], answer) {
-		t.Fatalf("TCP DNS: %v", e)
+	var tcpDNS net.Conn
+	// Cover an app's own resolver, the Android resolver and other ports
+	// reserved for DNS by the virtual subnet.
+	for _, dns := range []tcpip.FullAddress{{Addr: address("192.0.2.1"), Port: 53}, {Addr: address("198.19.0.1"), Port: 53}, {Addr: address("198.19.255.7"), Port: 5353}} {
+		u, e := gonet.DialUDP(phone, nil, &dns, ipv4.ProtocolNumber)
+		if e != nil {
+			t.Fatal(e)
+		}
+		u.SetDeadline(deadline)
+		if _, e = u.Write(query); e != nil {
+			t.Fatal(e)
+		}
+		got := make([]byte, mtu)
+		if n, e := u.Read(got); e != nil || !bytes.Equal(got[:n], answer) {
+			t.Fatalf("UDP DNS %v %x: %v", dns, got[:n], e)
+		}
+		u.Close()
+		if tcpDNS != nil {
+			tcpDNS.Close()
+		}
+		tcpDNS, e = gonet.DialContextTCP(ctx, phone, dns, ipv4.ProtocolNumber)
+		if e != nil {
+			t.Fatal(e)
+		}
+		tcpDNS.SetDeadline(deadline)
+		if _, e = tcpDNS.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(query))), query...)); e != nil {
+			t.Fatal(e)
+		}
+		if _, e = io.ReadFull(tcpDNS, got[:len(answer)+2]); e != nil || int(binary.BigEndian.Uint16(got)) != len(answer) || !bytes.Equal(got[2:len(answer)+2], answer) {
+			t.Fatalf("TCP DNS %v: %v", dns, e)
+		}
 	}
 	// Stop while TCP DNS is still open. Close must interrupt waits in both directions.
 	go adapter.Close()
@@ -168,7 +180,7 @@ func TestDescriptorOwnership(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		vpn, e := Start(fds[0], port)
+		vpn, e := Start(fds[0], port, false)
 		unix.Close(fds[1])
 		if port == 0 {
 			if e == nil {

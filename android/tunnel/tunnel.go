@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"sync"
@@ -32,22 +33,25 @@ import (
 const mtu = 1400
 
 type Tunnel struct {
-	ctx     context.Context
-	stop    context.CancelFunc
-	done    chan struct{}
-	dial    aggregate.Dial
-	dns     *resolver
-	streams chan struct{}
-	queries chan struct{}
+	ctx         context.Context
+	stop        context.CancelFunc
+	done        chan struct{}
+	dial        aggregate.Dial
+	udpEndpoint string
+	flows       chan struct{}
+	datagrams   sync.WaitGroup
+	dns         *resolver
+	streams     chan struct{}
+	queries     chan struct{}
 }
 
 // Start takes ownership of fd even on failure. The caller must exclude this
 // app's UID from the VPN so its own transport sockets use the physical network.
-func Start(fd, port int) (*Tunnel, error) {
-	return start(fd, port, newResolver)
+func Start(fd, port int, allowUDP bool) (*Tunnel, error) {
+	return start(fd, port, allowUDP, newResolver)
 }
 
-func start(fd, port int, resolverFor func(aggregate.Dial) *resolver) (*Tunnel, error) {
+func start(fd, port int, allowUDP bool, resolverFor func(aggregate.Dial) *resolver) (*Tunnel, error) {
 	if fd < 0 {
 		return nil, errors.New("invalid VPN descriptor")
 	}
@@ -67,18 +71,24 @@ func start(fd, port int, resolverFor func(aggregate.Dial) *resolver) (*Tunnel, e
 		return nil, errors.New("invalid local SOCKS port")
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	dial := aggregate.SOCKS(aggregate.Direct, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), "", "")
+	endpoint := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	dial := aggregate.SOCKS(aggregate.Direct, endpoint, "", "")
 	dns := resolverFor(dial)
 	t := &Tunnel{ctx: ctx, stop: stop, done: make(chan struct{}), dial: dial, dns: dns, streams: make(chan struct{}, 512), queries: make(chan struct{}, 128)}
+	if allowUDP {
+		t.udpEndpoint = endpoint
+		t.flows = make(chan struct{}, 128)
+	}
 	link := channel.New(512, mtu, "")
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
 	})
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcp.NewForwarder(s, 0, 256, t.forwardTCP).HandlePacket)
-	// Reject unsupported UDP in the stack (e.g. QUIC can fall back to TCP).
+	// Create the connected endpoint synchronously to queue further datagrams
+	// for this flow while SOCKS5 negotiates its association.
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
-		return id.LocalPort == 53 && t.forwardDNS(udp.NewForwarderRequest(s, id, pkt))
+		return t.forwardUDP(udp.NewForwarderRequest(s, id, pkt))
 	})
 	if err := configure(s, link); err != nil {
 		stop()
@@ -155,6 +165,7 @@ func (t *Tunnel) serve(dev *os.File, s *stack.Stack, link *channel.Endpoint) {
 	dev.Close()
 	pumps.Wait()
 	s.Destroy()
+	t.datagrams.Wait()
 	t.dns.client.CloseIdleConnections()
 	close(t.done)
 }
@@ -172,6 +183,10 @@ func (t *Tunnel) forwardTCP(req *tcp.ForwarderRequest) {
 		return
 	}
 	id := req.ID()
+	if id.LocalPort == 853 {
+		req.Complete(true)
+		return
+	}
 	var q waiter.Queue
 	ep, err := req.CreateEndpoint(&q)
 	req.Complete(err != nil)
@@ -180,7 +195,7 @@ func (t *Tunnel) forwardTCP(req *tcp.ForwarderRequest) {
 	}
 	app := gonet.NewTCPConn(&q, ep)
 	defer app.Close()
-	if id.LocalPort == 53 {
+	if dnsDestination(id) {
 		t.dns.serve(t.ctx, app, true)
 		return
 	}
@@ -215,23 +230,82 @@ func relay(dst, src net.Conn) {
 	src.Close()
 }
 
-func (t *Tunnel) forwardDNS(req *udp.ForwarderRequest) bool {
+// Intercept ordinary DNS even if the app chose its own resolver. The
+// virtual resolver range is reserved regardless of port, except for 853.
+var virtualDNS = netip.MustParsePrefix("198.19.0.0/16")
+
+func dnsDestination(id stack.TransportEndpointID) bool {
+	addr, _ := netip.AddrFromSlice(id.LocalAddress.AsSlice())
+	return id.LocalPort == 53 || virtualDNS.Contains(addr.Unmap())
+}
+
+func (t *Tunnel) forwardUDP(req *udp.ForwarderRequest) bool {
+	id := req.ID()
+	if id.LocalPort == 853 || t.ctx.Err() != nil {
+		return false
+	}
+	dns := dnsDestination(id)
+	// Reserve DNS capacity independently. A nil flows channel rejects UDP
+	// on TCP-only profiles, allowing apps to fall back to TCP.
+	slots := t.flows
+	if dns {
+		slots = t.queries
+	}
 	select {
-	case t.queries <- struct{}{}:
+	case slots <- struct{}{}:
 	default:
 		return false
 	}
 	var q waiter.Queue
 	ep, err := req.CreateEndpoint(&q)
 	if err != nil {
-		<-t.queries
+		<-slots
 		return false
 	}
-	go func() {
-		defer func() { <-t.queries }()
-		conn := gonet.NewUDPConn(&q, ep)
-		defer conn.Close()
-		t.dns.serve(t.ctx, conn, false)
-	}()
+	t.datagrams.Go(func() {
+		defer func() { <-slots }()
+		app := gonet.NewUDPConn(&q, ep)
+		defer app.Close()
+		if dns {
+			defer context.AfterFunc(t.ctx, func() { app.Close() })()
+			t.dns.serve(t.ctx, app, false)
+			return
+		}
+		target := net.JoinHostPort(id.LocalAddress.String(), strconv.Itoa(int(id.LocalPort)))
+		ctx, cancel := context.WithTimeout(t.ctx, 10*time.Second)
+		remote, err := aggregate.DialUDP(ctx, t.udpEndpoint, target)
+		cancel()
+		if err != nil {
+			return
+		}
+		relayUDP(t.ctx, app, remote, 2*time.Minute)
+	})
 	return true
+}
+
+// One association per app flow. Either direction can keep a call alive;
+// close both sockets on inactivity, session loss or VPN shutdown.
+func relayUDP(ctx context.Context, app, remote net.Conn, idle time.Duration) {
+	closeBoth := sync.OnceFunc(func() { remote.Close(); app.Close() })
+	defer context.AfterFunc(ctx, closeBoth)()
+	timer := time.AfterFunc(idle, closeBoth)
+	defer timer.Stop()
+	copyPackets := func(dst, src net.Conn) {
+		defer closeBoth()
+		buf := make([]byte, 65535)
+		for {
+			n, err := src.Read(buf)
+			if err != nil {
+				return
+			}
+			if written, err := dst.Write(buf[:n]); err != nil || written != n {
+				return
+			}
+			timer.Reset(idle)
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() { copyPackets(remote, app) })
+	copyPackets(app, remote)
+	wg.Wait()
 }

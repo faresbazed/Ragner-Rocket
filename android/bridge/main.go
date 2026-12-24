@@ -79,7 +79,7 @@ func RRStart(data unsafe.Pointer, size C.int) *C.char {
 func RRAttach(fd C.int) *C.char {
 	session.Lock()
 	defer session.Unlock()
-	vpn, err := tunnel.Start(int(fd), session.port)
+	vpn, err := tunnel.Start(int(fd), session.port, session.run != nil && session.run.UDPEnabled())
 	if err != nil {
 		return C.CString("Cannot start VPN packet forwarding.")
 	}

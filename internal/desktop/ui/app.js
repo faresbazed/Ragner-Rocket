@@ -174,21 +174,26 @@ function configure() {
   updateRouting();
 }
 function updateRouting() {
-  const vpn = radio('routing').value === 'vpn';
-  $('routingHint').textContent =
-    info.state === 'online' && !info.stats.down
-      ? vpn
-        ? 'Open a website to check your VPN connection.'
-        : 'Point an app at the SOCKS5 address and open a site to check the connection.'
-      : vpn
-        ? android
-          ? 'Routes Android TCP and DNS. Other UDP is blocked.'
-          : info.admin
-          ? 'Routes Windows TCP and DNS. Other UDP is blocked.'
-          : 'Exit and run as administrator to route Windows TCP and DNS.'
-        : $('transport').value === 'local'
-          ? 'External endpoints work in local proxy mode only.'
-          : 'Set apps to use the local SOCKS5 address.';
+  const vpn = info.port ? info.vpn : radio('routing').value === 'vpn';
+  const mode = info.mode || $('transport').value;
+  const link = $('link').value.trim().toLowerCase();
+  const nativeUDP = /^(socks|ss):/.test(link);
+  const preview = mode === 'local' || (mode === 'xray' && !link.startsWith('http:') &&
+    !(nativeUDP && $('proxy').value.trim()) && !(/^ss:/.test(link) && /[?&]plugin=.+/.test(link)));
+  const udp = info.state === 'online' ? info.stats.udpEnabled : preview;
+  const hint = $('udpHint');
+  const message = udp
+    ? mode === 'local' ? 'TCP + UDP · The local SOCKS5 endpoint must support UDP ASSOCIATE.'
+      : 'TCP + UDP · Calls and QUIC require a UDP-capable Xray or SOCKS5 exit.'
+    : mode === 'xray' ? 'TCP only · This Xray link or upstream proxy cannot carry UDP.'
+      : 'TCP only · SSH and DNS tunnels cannot carry UDP calls or QUIC, even with Xray.';
+  if (hint.textContent !== message) hint.textContent = message;
+  hint.classList.toggle('limited', !udp);
+  $('routingHint').textContent = vpn
+    ? android || info.admin ? 'VPN intercepts DNS and blocks port 853.'
+      : 'Exit and run as administrator to route Windows traffic.'
+    : mode === 'local' ? 'External endpoints work in local proxy mode only.'
+      : 'Set apps to use the local SOCKS5 address.';
   $('address').textContent = `127.0.0.1:${info.port || $('port').value || '—'}`;
   $('listenerMode').textContent = (info.port ? info.vpn : vpn) ? 'VPN + SOCKS5' : 'SOCKS5';
 }
@@ -207,7 +212,7 @@ $('transport').onchange = () => {
   }
   configure();
 };
-$('port').oninput = updateRouting;
+for (const id of ['port', 'link', 'proxy']) $(id).oninput = updateRouting;
 function adjust(value, fromInput = false) {
   const n = Math.min(32, Math.max(1, Math.round(Number(value)) || 1));
   if (!fromInput) $('sessions').value = n;
@@ -236,6 +241,7 @@ $('paste').onclick = async () => {
     const text = (android ? await api('paste') : await navigator.clipboard.readText()).trim();
     if (!$('options').disabled && !$('linkRow').hidden) {
       $('link').value = text;
+      updateRouting();
       $('link').focus();
     }
   } catch {
@@ -598,7 +604,7 @@ function render(s) {
   const lanes = renderLanes(s, online, speed);
   last = online ? { time: now, ...s.stats, lanes } : null;
   $('activity').textContent = online
-    ? `${s.stats.active} active stream${s.stats.active === 1 ? '' : 's'}`
+    ? `${s.stats.active} active flow${s.stats.active === 1 ? '' : 's'}`
     : android ? 'Android' : s.admin ? 'Administrator' : 'Standard user';
   if (s.error && knownError !== s.error) notice(s.error);
   knownError = s.error;
@@ -661,7 +667,7 @@ if (android) {
   $('vpnLabel').textContent = 'Android VPN';
   $('saveHint').textContent = 'Encrypted on this device with Android Keystore. Includes any link and password you entered.';
   $('guideTitle').textContent = 'Connect your device';
-  $('routeGuide').textContent = 'Select Android VPN and allow the system request to route TCP and DNS from other apps. Other UDP is blocked. Local proxy works with apps configured for SOCKS5. You can leave the dashboard and disconnect from the notification.';
+  $('routeGuide').textContent = 'Select Android VPN and allow the system request to route traffic from other apps. Local proxy works with apps configured for SOCKS5. You can leave the dashboard and disconnect from the notification.';
   const current = JSON.parse(android.call('current', '{}')).value;
   if (current) load(current);
   else modes();

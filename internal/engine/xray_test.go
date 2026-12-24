@@ -101,6 +101,7 @@ func TestXrayLinks(t *testing.T) {
 					t.Fatalf("Shadowsocks plugin missing: %+v", p)
 				}
 			}},
+		{name: "socks-noauth", link: "socks://node.example.org:1080", network: "tcp"},
 		{name: "socks-outbound", link: "socks://user:pass@node.example.org:1080", network: "tcp",
 			check: func(t *testing.T, p peer) {
 				if p.protocol != "socks" || p.settings["user"] != "user" || p.settings["pass"] != "pass" {
@@ -127,7 +128,7 @@ func TestXrayLinks(t *testing.T) {
 			if c.check != nil {
 				c.check(t, p)
 			}
-			cfg := p.config(34001, "127.0.0.1:34002")
+			cfg := p.config(34001, "127.0.0.1:34002", true)
 			if !json.Valid(cfg) || !bytes.Contains(cfg, []byte(`"port":34002`)) {
 				t.Fatalf("bad outbound config for %s: %s", c.name, cfg)
 			}
@@ -165,7 +166,7 @@ func TestXHTTPHeaders(t *testing.T) {
 	if q.peer.headers.Get("X-Test") != "demo" {
 		t.Fatal("XHTTP headers were dropped")
 	}
-	cfg := q.peer.config(34001, "127.0.0.1:34002")
+	cfg := q.peer.config(34001, "127.0.0.1:34002", true)
 	if !bytes.Contains(cfg, []byte(`"X-Test":"demo"`)) {
 		t.Fatalf("XHTTP headers missing from the outbound: %s", cfg)
 	}

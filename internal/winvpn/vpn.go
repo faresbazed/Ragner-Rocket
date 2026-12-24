@@ -54,7 +54,7 @@ func (v *VPN) Running() bool {
 // Start starts the optional adapter. For direct connections pass only the
 // first hop (the proxy URL, SSH host or Xray link) as upstream. DNS
 // transports bootstrap only their resolver; the remote side dials the rest.
-func Start(ctx context.Context, dir string, socksPort int, mode, resolver string, upstream ...string) (*VPN, error) {
+func Start(ctx context.Context, dir string, socksPort int, mode, resolver string, allowUDP bool, upstream ...string) (*VPN, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -69,7 +69,7 @@ func Start(ctx context.Context, dir string, socksPort int, mode, resolver string
 	if err != nil {
 		return nil, err
 	}
-	data, err := settings(exe, dir, socksPort, mode, resolver, upstream...)
+	data, err := settings(exe, dir, socksPort, mode, resolver, allowUDP, upstream...)
 	if err != nil {
 		return nil, err
 	}

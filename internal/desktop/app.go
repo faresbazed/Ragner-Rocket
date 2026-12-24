@@ -30,7 +30,7 @@ import (
 //go:embed ui/*
 var assets embed.FS
 
-const Version = "0.3.1"
+const Version = "0.3.2"
 
 type profile struct {
 	engine.Profile
@@ -80,7 +80,7 @@ func (c *controller) serve(ctx context.Context, cancel context.CancelFunc, p pro
 	var vpn *winvpn.VPN
 	run, err := engine.Start(ctx, p.Profile)
 	if err == nil && ctx.Err() == nil && p.VPN {
-		vpn, err = winvpn.Start(ctx, c.dir, p.Port, p.Mode, p.Resolver, p.Profile.UpstreamHosts()...)
+		vpn, err = winvpn.Start(ctx, c.dir, p.Port, p.Mode, p.Resolver, run.UDPEnabled(), p.Profile.UpstreamHosts()...)
 	}
 	if err == nil && ctx.Err() == nil {
 		c.mu.Lock()

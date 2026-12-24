@@ -70,6 +70,7 @@
           <button type="button" class="accent" id="pingSessions" hidden>Ping all sessions</button>
         </div>
         <p id="sessionStatus" role="status" hidden></p>
+        <p class="hint" id="udpHint" role="status"></p>
         <fieldset id="options" disabled>
           <div class="block">
             <div class="label" id="protocolLabel">Protocol</div>
@@ -356,10 +357,16 @@
           Ping a session to check its latency or turn on auto-ping for regular checks. Xray pings use connectivitycheck.gstatic.com through the session. Green is below
           180 ms, amber is 180–399 ms, and red is 400 ms or more or a timeout.
         </p>
+        <h3>UDP and DNS</h3>
+        <p>
+          UDP calls and QUIC need a compatible direct Xray or SOCKS5 exit. SSH, SlowDNS and
+          Slipstream are TCP only, even with Xray. VPN mode captures DNS on port 53 and in
+          198.19.0.0/16. Port 853 is blocked for both TCP and UDP.
+        </p>
         <h3>Routing</h3>
         <p id="routeGuide">
-          Local proxy works with apps configured for SOCKS5. To route Windows TCP traffic, run
-          Ragnar-Rocket as administrator and select Windows VPN. General UDP traffic is unsupported. Keep
+          Local proxy works with apps configured for SOCKS5. To route Windows traffic, run
+          Ragnar-Rocket as administrator and select Windows VPN. Keep
           this window open while connected.
         </p>
       </div>
