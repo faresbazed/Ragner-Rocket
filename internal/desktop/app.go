@@ -30,7 +30,7 @@ import (
 //go:embed ui/*
 var assets embed.FS
 
-const Version = "0.4.0"
+const Version = "0.4.1"
 
 type profile struct {
 	engine.Profile
