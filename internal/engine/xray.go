@@ -73,6 +73,15 @@ func parseLink(link string) (peer, error) {
 		p.wsHost = q.Get("host")
 		p.sni = q.Get("sni")
 		p.path = q.Get("path")
+		// Some share-link generators encode the leading slash twice
+		// (path=%252Froute). ParseQuery removes one layer, leaving %2Froute,
+		// which Xray would send as a different WebSocket path. Decode that
+		// leading slash once so both single and double encoded links work.
+		if strings.HasPrefix(strings.ToLower(p.path), "%2f") {
+			if decoded, err := url.PathUnescape(p.path); err == nil && strings.HasPrefix(decoded, "/") {
+				p.path = decoded
+			}
+		}
 		if q.Has("plugin") || q.Has("pbk") || q.Has("insecure") || q.Has("allowInsecure") {
 			return p, bad
 		}
@@ -83,6 +92,9 @@ func parseLink(link string) (peer, error) {
 				return p, bad
 			}
 			flow := q.Get("flow")
+			if flow == "none" {
+				flow = ""
+			}
 			if flow != "" && !(flow == "xtls-rprx-vision" && security == "tls" && p.network != "ws") {
 				return p, bad
 			}

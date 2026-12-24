@@ -212,14 +212,17 @@ func TestXrayLinks(t *testing.T) {
 	vmess := base64.StdEncoding.EncodeToString([]byte(`{"v":"2","add":"node.example.org","port":"443","id":"` + id + `","aid":"0","scy":"auto","net":"ws","host":"node.example.org","path":"/ragnar-vmess","tls":"tls","sni":"node.example.org"}`))
 	key := base64.StdEncoding.EncodeToString(make([]byte, 16))
 	ss := base64.RawURLEncoding.EncodeToString([]byte("2022-blake3-aes-128-gcm:" + key + ":" + key))
-	for _, link := range []string{"vless://" + id + "@node.example.org:443?encryption=none&security=tls&type=ws&path=/ragnar-vless", "vmess://" + vmess, "trojan://test%21@node.example.org:443?security=tls&type=ws&path=/ragnar-trojan", "ss://" + ss + "@node.example.org:443?type=ws&path=/ragnar-ssws&security=tls"} {
+	for _, link := range []string{"vless://" + id + "@node.example.org:443?encryption=none&security=tls&type=ws&path=/ragnar-vless", "vless://" + id + "@fares.cc.cd:443/?security=tls&encryption=none&headerType=none&type=ws&flow=none&host=fares.cc.cd&path=%252fragnar-vless&fp=chrome&sni=pubgmobile.com&alpn=http%2f1.1#Ragnar-fares-VLESS", "vmess://" + vmess, "trojan://test%21@node.example.org:443?security=tls&type=ws&path=/ragnar-trojan", "ss://" + ss + "@node.example.org:443?type=ws&path=/ragnar-ssws&security=tls"} {
 		peer, e := parseLink(link)
 		if e != nil {
 			t.Error(e)
 			continue
 		}
+		if peer.protocol == "vless" && strings.Contains(link, "fares.cc.cd") && peer.path != "/ragnar-vless" {
+			t.Errorf("double-encoded WebSocket path was not normalized: %q", peer.path)
+		}
 		cfg := peer.config(34001, 34002)
-		if !json.Valid(cfg) || !bytes.Contains(cfg, []byte(`"serverName":"node.example.org"`)) || !bytes.Contains(cfg, []byte(`"host":"node.example.org"`)) || !bytes.Contains(cfg, []byte(`"port":34002`)) {
+		if !json.Valid(cfg) || !bytes.Contains(cfg, []byte(`"serverName":"`+peer.sni+`"`)) || !bytes.Contains(cfg, []byte(`"host":"`+peer.wsHost+`"`)) || !bytes.Contains(cfg, []byte(`"port":34002`)) {
 			t.Errorf("bad relay target for %s", peer.protocol)
 		}
 		if os.Getenv("RAGNAR_TEST_XRAY") != "" {
