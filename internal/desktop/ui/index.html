@@ -70,6 +70,10 @@
           <button type="button" class="accent" id="pingSessions" hidden>Ping all sessions</button>
         </div>
         <p id="sessionStatus" role="status" hidden></p>
+        <div id="hostKeyNote" hidden>
+          <p class="hint" id="hostKeyText"></p>
+          <button type="button" id="pinHostKey" class="accent">Pin this key</button>
+        </div>
         <p class="hint" id="udpHint" role="status"></p>
         <fieldset id="options" disabled>
           <div class="block">
@@ -323,7 +327,7 @@
             </div>
             <div class="block">
               <label for="fingerprint">SSH host key fingerprint</label
-              ><input id="fingerprint" placeholder="SHA256:…" spellcheck="false" required />
+              ><input id="fingerprint" placeholder="Blank learns it on the first connection" spellcheck="false" />
             </div>
           </div>
           <div class="block" id="endpointsRow" hidden>

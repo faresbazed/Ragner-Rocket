@@ -43,6 +43,16 @@ type laneRun struct {
 	health, ping probe
 	udpEndpoint  string
 	stderr       *ring
+	hostKey      atomic.Value
+}
+
+// seenHostKey is the SSH key this lane was given, when the profile did not pin
+// one. The dashboard shows it so it can be pinned.
+func (r *laneRun) seenHostKey() string {
+	if v, ok := r.hostKey.Load().(string); ok {
+		return v
+	}
+	return ""
 }
 
 // diagnostic returns the tail of the last engine output, so a failure can say
@@ -66,6 +76,16 @@ type session struct {
 	udp              *aggregate.UDPLane
 	manual           chan struct{}
 	up, down, active atomic.Int64
+	hostKey          atomic.Value
+}
+
+// learnedHostKey is the SSH key the current generation was given, kept on the
+// session so it outlives the lane that learned it.
+func (s *session) learnedHostKey() string {
+	if v, ok := s.hostKey.Load().(string); ok {
+		return v
+	}
+	return ""
 }
 
 type Stats struct {
@@ -80,6 +100,7 @@ type LaneStats struct {
 	ID       int    `json:"id"`
 	State    string `json:"state"`
 	Resolver string `json:"resolver,omitempty"`
+	HostKey  string `json:"hostKey,omitempty"`
 	PingMs   *int64 `json:"pingMs"`
 	Up       int64  `json:"up"`
 	Down     int64  `json:"down"`
@@ -91,7 +112,7 @@ func (r *Run) Stats() Stats {
 	st.Running = r.ctx.Err() == nil
 	for _, s := range r.lanes {
 		s.mu.Lock()
-		l := LaneStats{ID: s.id, Resolver: s.resolver, State: s.state, Up: s.up.Load(), Down: s.down.Load(), Active: s.active.Load()}
+		l := LaneStats{ID: s.id, Resolver: s.resolver, State: s.state, Up: s.up.Load(), Down: s.down.Load(), Active: s.active.Load(), HostKey: s.learnedHostKey()}
 		if s.pingMs != nil {
 			v := *s.pingMs
 			l.PingMs = &v
@@ -229,6 +250,11 @@ func (s *session) publish(state string, dial aggregate.Dial, lane *laneRun) {
 	defer s.mu.Unlock()
 	s.state, s.current, s.pingMs = state, dial, nil
 	s.udp = nil
+	if lane != nil {
+		if key := lane.seenHostKey(); key != "" {
+			s.hostKey.Store(key)
+		}
+	}
 	if lane != nil && lane.udpEndpoint != "" {
 		s.udp = &aggregate.UDPLane{Lifetime: lane.ctx, Endpoint: lane.udpEndpoint, Up: &s.up, Down: &s.down, Active: &s.active}
 	}

@@ -305,8 +305,13 @@ func (r *laneRun) openSSH(ctx context.Context, q plan, dialTarget, sshTarget str
 		Auth:              auth,
 		HostKeyAlgorithms: []string{ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521, ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256, ssh.KeyAlgoRSA},
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
-			if ssh.FingerprintSHA256(key) != fp {
-				mismatch = fmt.Errorf("SSH server key mismatch; verify the %s host fingerprint with your server administrator", key.Type())
+			seen := ssh.FingerprintSHA256(key)
+			if fp == "" {
+				r.hostKey.Store(seen)
+				return nil
+			}
+			if seen != fp {
+				mismatch = fmt.Errorf("SSH server key mismatch; the server presented %s. If that is your server, pin the new key in the profile", seen)
 				return mismatch
 			}
 			return nil

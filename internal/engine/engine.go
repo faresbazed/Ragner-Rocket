@@ -230,9 +230,13 @@ func prepare(p Profile) (plan, error) {
 		if !q.dns && (!validHost(p.Host) || !validPort(p.SSHPort)) {
 			return q, errors.New("enter your SSH host and port")
 		}
-		fp, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(p.Fingerprint, "SHA256:"))
-		if !strings.HasPrefix(p.Fingerprint, "SHA256:") || err != nil || len(fp) != 32 {
-			return q, errors.New("enter the SSH server key fingerprint (SHA256:…)")
+		// A blank fingerprint is allowed: the first connection learns the key
+		// and the dashboard offers to pin it. A filled one is still enforced.
+		if p.Fingerprint != "" {
+			fp, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(p.Fingerprint, "SHA256:"))
+			if !strings.HasPrefix(p.Fingerprint, "SHA256:") || err != nil || len(fp) != 32 {
+				return q, errors.New("enter the SSH server key fingerprint (SHA256:…) or leave it blank to learn it on the first connection")
+			}
 		}
 	}
 	if q.dns || q.slip {

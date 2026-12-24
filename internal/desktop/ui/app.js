@@ -321,6 +321,22 @@ function reveal(button, visible) {
 document.querySelectorAll('[data-reveal]').forEach((button) => {
   button.onclick = () => reveal(button, $(button.dataset.reveal).type === 'password');
 });
+// Pinning writes the learned key into the saved profile straight away, since
+// the form is hidden while a connection is up.
+$('pinHostKey').onclick = async () => {
+  const key = $('pinHostKey').dataset.key;
+  if (!key) return;
+  $('fingerprint').value = key;
+  $('hostKeyNote').hidden = true;
+  const profile = saved.find((p) => p.id && p.id === selectedID);
+  if (!profile) return notice('Key filled in. Save the profile to keep it.', true);
+  try {
+    profiles(await api('save', { ...profile, fingerprint: key }));
+    notice('Key pinned to this profile.', true);
+  } catch (error) {
+    notice(error.message);
+  }
+};
 $('paste').onclick = async () => {
   try {
     const text = (android ? await api('paste') : await navigator.clipboard.readText()).trim();
@@ -730,6 +746,13 @@ function render(s) {
   ]
     .map((n) => String(n).padStart(2, '0'))
     .join(':');
+  const learned = (s.stats.lanes || []).map((lane) => lane.hostKey).find(Boolean) || '';
+  const unpinned = !$('fingerprint').value.trim();
+  $('hostKeyNote').hidden = !(online && learned && unpinned);
+  if (learned) {
+    $('pinHostKey').dataset.key = learned;
+    $('hostKeyText').textContent = `This server presented ${learned}. Pin it so a different key is refused next time.`;
+  }
   const active = saved.find((p) => p.id && p.id === s.active);
   $('route').textContent = active
     ? `${active.name} · ${describe(active).text}`

@@ -237,13 +237,19 @@ func TestProfiles(t *testing.T) {
 		t.Fatal("accepted invalid Slipstream SSH certificate")
 	}
 	for _, f := range []func(*Profile){
-		func(p *Profile) { p.Pubkey = "too short" }, func(p *Profile) { p.Sessions = 33 }, func(p *Profile) { p.Sessions = 0 }, func(p *Profile) { p.NS = "-bad" }, func(p *Profile) { p.Proxy = "http://broken" }, func(p *Profile) { p.Payload = "Host: other.example.org" }, func(p *Profile) { p.Payload = "X-A: b\n\nGET / HTTP/1.1" }, func(p *Profile) { p.Link = "vless://" + id + "@example.org:123?type=kcp" }, func(p *Profile) { p.Fingerprint = "" },
+		func(p *Profile) { p.Pubkey = "too short" }, func(p *Profile) { p.Sessions = 33 }, func(p *Profile) { p.Sessions = 0 }, func(p *Profile) { p.NS = "-bad" }, func(p *Profile) { p.Proxy = "http://broken" }, func(p *Profile) { p.Payload = "Host: other.example.org" }, func(p *Profile) { p.Payload = "X-A: b\n\nGET / HTTP/1.1" }, func(p *Profile) { p.Link = "vless://" + id + "@example.org:123?type=kcp" }, func(p *Profile) { p.Fingerprint = "SHA256:short" },
 	} {
 		copy := p
 		f(&copy)
 		if _, e := prepare(copy); e == nil {
 			t.Fatal("accepted invalid profile")
 		}
+	}
+	// A profile with no pinned key is valid: the first connection learns it.
+	unpinned := p
+	unpinned.Fingerprint = ""
+	if _, e := prepare(unpinned); e != nil {
+		t.Fatalf("a profile with no pinned SSH key was rejected: %v", e)
 	}
 }
 
