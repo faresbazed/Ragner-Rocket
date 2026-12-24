@@ -168,7 +168,7 @@ func PingProfile(ctx context.Context, p Profile) (int64, error) {
 			}
 			target = u.Host
 		} else if p.Mode == "xray" {
-			peer, err := parseLink(p.Link)
+			peer, err := p.peerFor()
 			if err != nil || peer.udp {
 				return -1, invalid
 			}

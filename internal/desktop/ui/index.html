@@ -109,13 +109,138 @@
                 placeholder="vless://, vmess://, trojan://, ss://, socks:// or http://"
                 spellcheck="false"
                 autocomplete="off"
-                required
               /><button type="button" class="icon" data-reveal="link" aria-label="Show link">
                 <i data-icon="eye"></i></button
               ><button type="button" id="paste" class="accent">
                 <i data-icon="clipboard-paste"></i>Paste
               </button>
             </div>
+          </div>
+          <div id="manualRow" class="block" hidden>
+            <details id="manual">
+              <summary>
+                <i data-icon="sliders-horizontal"></i>Connection details<i data-icon="chevron-down"></i>
+              </summary>
+              <p class="hint" id="manualHint">
+                Paste a link above and press Fill from link, or enter the details yourself. Every value is used
+                exactly as entered, including a server name that differs from the certificate.
+              </p>
+              <button type="button" id="import" class="accent">
+                <i data-icon="clipboard-paste"></i>Fill from link
+              </button>
+              <div class="pair">
+                <div>
+                  <label for="proto">Protocol</label>
+                  <div class="select">
+                    <select id="proto">
+                      <option value="vless">VLESS</option>
+                      <option value="vmess">VMess</option>
+                      <option value="trojan">Trojan</option>
+                      <option value="shadowsocks">Shadowsocks</option>
+                      <option value="socks">SOCKS5</option>
+                      <option value="http">HTTP</option>
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label for="security">Security</label>
+                  <div class="select">
+                    <select id="security">
+                      <option value="tls">TLS</option>
+                      <option value="none">None</option>
+                      <option value="reality">REALITY</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+              <div class="pair host">
+                <div>
+                  <label for="serverHost">Server address</label
+                  ><input id="serverHost" spellcheck="false" placeholder="fares.cc.cd" />
+                </div>
+                <div>
+                  <label for="serverPort">Port</label
+                  ><input id="serverPort" type="number" min="1" max="65535" placeholder="443" />
+                </div>
+              </div>
+              <div class="block">
+                <label for="uuid">UUID or password</label
+                ><input id="uuid" spellcheck="false" autocomplete="off" />
+              </div>
+              <div class="pair">
+                <div>
+                  <label for="network">Transport</label>
+                  <div class="select">
+                    <select id="network">
+                      <option value="ws">WebSocket</option>
+                      <option value="tcp">TCP</option>
+                      <option value="grpc">gRPC</option>
+                      <option value="xhttp">XHTTP</option>
+                      <option value="httpupgrade">HTTPUpgrade</option>
+                      <option value="kcp">KCP</option>
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label for="path">Path</label><input id="path" spellcheck="false" placeholder="/" />
+                </div>
+              </div>
+              <div class="pair">
+                <div>
+                  <label for="hostHeader">Host header</label
+                  ><input id="hostHeader" spellcheck="false" />
+                </div>
+                <div>
+                  <label for="serviceName">gRPC service</label
+                  ><input id="serviceName" spellcheck="false" />
+                </div>
+              </div>
+              <div class="pair">
+                <div>
+                  <label for="alpn">ALPN</label
+                  ><input id="alpn" spellcheck="false" placeholder="h2,http/1.1" />
+                </div>
+                <div>
+                  <label for="fp">Fingerprint</label
+                  ><input id="fp" spellcheck="false" placeholder="chrome" />
+                </div>
+              </div>
+              <div class="pair">
+                <div>
+                  <label for="flow">Flow</label
+                  ><input id="flow" spellcheck="false" placeholder="xtls-rprx-vision" />
+                </div>
+                <div>
+                  <label for="encryption">Encryption</label
+                  ><input id="encryption" spellcheck="false" placeholder="none" />
+                </div>
+              </div>
+              <div class="pair">
+                <div>
+                  <label for="pbk">REALITY public key</label
+                  ><input id="pbk" spellcheck="false" />
+                </div>
+                <div>
+                  <label for="sid">Short ID</label><input id="sid" spellcheck="false" />
+                </div>
+              </div>
+              <div class="block">
+                <label for="spx">REALITY spiderX</label
+                ><input id="spx" spellcheck="false" placeholder="/" />
+              </div>
+              <div class="block">
+                <label for="verifyName">Verify certificate as <small>Optional</small></label
+                ><input
+                  id="verifyName"
+                  spellcheck="false"
+                  placeholder="Check the certificate against this name"
+                />
+              </div>
+              <label class="autoCheck"
+                ><input type="checkbox" id="allowInsecure" />Allow insecure, connect without checking the
+                certificate</label
+              >
+            </details>
           </div>
           <div class="block" id="dnsRows" hidden>
             <div class="pair">

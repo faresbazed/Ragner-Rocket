@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/faresbazed/Ragner-Rocket/internal/aggregate"
@@ -41,6 +42,41 @@ func binary(name string) (string, error) {
 	return path, nil
 }
 
+// ring keeps the tail of an engine's diagnostics for the next error message.
+type ring struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (r *ring) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.buf = append(r.buf, p...)
+	if len(r.buf) > 8192 {
+		r.buf = r.buf[len(r.buf)-8192:]
+	}
+	return len(p), nil
+}
+
+// tail returns the last lines the engine wrote, without its own noise prefix.
+func (r *ring) tail() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := strings.TrimSpace(string(r.buf))
+	if s == "" {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	if len(lines) > 6 {
+		lines = lines[len(lines)-6:]
+	}
+	s = strings.TrimSpace(strings.Join(lines, " "))
+	if len(s) > 600 {
+		s = s[len(s)-600:]
+	}
+	return ": " + s
+}
+
 type buildCommand func(int) ([]string, []byte)
 
 func (r *laneRun) launch(ctx context.Context, name string, build buildCommand, isSOCKS bool) (string, error) {
@@ -68,6 +104,10 @@ func (r *laneRun) launch(ctx context.Context, name string, build buildCommand, i
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
+	if r.stderr == nil {
+		r.stderr = &ring{}
+	}
+	cmd.Stderr = r.stderr
 	hideWindow(cmd)
 	ln.Close()
 	if err = cmd.Start(); err != nil {
@@ -81,7 +121,7 @@ func (r *laneRun) launch(ctx context.Context, name string, build buildCommand, i
 	for {
 		select {
 		case <-exited:
-			return "", fmt.Errorf("%s exited during setup; check the settings and engine version", name)
+			return "", fmt.Errorf("%s exited during setup%s", name, r.diagnostic())
 		case <-ctx.Done():
 			return "", fmt.Errorf("%s startup cancelled or timed out", name)
 		case <-ticker.C:

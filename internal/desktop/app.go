@@ -30,12 +30,23 @@ import (
 //go:embed ui/*
 var assets embed.FS
 
-const Version = "0.3.2"
+const Version = "0.4.0"
 
 type profile struct {
 	engine.Profile
-	VPN bool `json:"vpn"`
+	ID  string `json:"id"`
+	VPN bool   `json:"vpn"`
 }
+
+// newID gives a saved profile an identity that survives renaming and editing.
+func newID() string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(b[:])
+}
+
 type controller struct {
 	mu                  sync.Mutex
 	dir, state, problem string
@@ -44,6 +55,7 @@ type controller struct {
 	done                chan struct{}
 	run                 *engine.Run
 	current             profile
+	active              string
 }
 
 func (c *controller) connect(root context.Context, p profile) error {
@@ -71,6 +83,7 @@ func (c *controller) connect(root context.Context, p profile) error {
 	c.cancel = cancel
 	c.done = make(chan struct{})
 	c.current = p
+	c.active = p.ID
 	c.state = "starting"
 	c.problem = ""
 	go c.serve(ctx, cancel, p, c.done)
@@ -128,7 +141,7 @@ func (c *controller) serve(ctx context.Context, cancel context.CancelFunc, p pro
 }
 func cleanError(err error, p profile) string {
 	s := err.Error()
-	for _, v := range []string{p.Link, p.Password, p.PrivateKey, p.KeyPassphrase, p.Proxy, p.Cert, p.Payload} {
+	for _, v := range []string{p.Link, p.UUID, p.Password, p.PrivateKey, p.KeyPassphrase, p.Proxy, p.Cert, p.Payload} {
 		if v != "" {
 			s = strings.ReplaceAll(s, v, "[hidden]")
 		}
@@ -168,7 +181,7 @@ func (c *controller) status() any {
 		stats = c.run.Stats()
 		seconds = int(time.Since(c.start) / time.Second)
 	}
-	return map[string]any{"version": Version, "windows": runtime.GOOS == "windows", "admin": admin(), "state": c.state, "error": c.problem, "stats": stats, "seconds": seconds, "port": c.current.Port, "mode": c.current.Mode, "sessions": c.current.Sessions, "vpn": c.current.VPN}
+	return map[string]any{"version": Version, "windows": runtime.GOOS == "windows", "admin": admin(), "state": c.state, "error": c.problem, "stats": stats, "seconds": seconds, "port": c.current.Port, "mode": c.current.Mode, "sessions": c.current.Sessions, "vpn": c.current.VPN, "active": c.active}
 }
 
 type vault struct {
@@ -196,11 +209,23 @@ func (v *vault) update(op string, p profile) ([]profile, error) {
 	if len(p.Name) == 0 || len(p.Name) > 160 {
 		return nil, errors.New("Enter a short profile name.")
 	}
+	// A profile keeps its identity when it is renamed or edited, so editing
+	// one never leaves a second copy behind.
+	index := -1
 	for i, q := range list {
-		if strings.EqualFold(q.Name, p.Name) {
-			list = append(list[:i], list[i+1:]...)
+		if (p.ID != "" && q.ID == p.ID) || strings.EqualFold(q.Name, p.Name) {
+			index = i
 			break
 		}
+	}
+	if index >= 0 {
+		if p.ID == "" {
+			p.ID = list[index].ID
+		}
+		list = append(list[:index], list[index+1:]...)
+	}
+	if p.ID == "" {
+		p.ID = newID()
 	}
 	if op == "save" {
 		list = append([]profile{p}, list...)
@@ -327,6 +352,15 @@ func Run(parent context.Context) error {
 				defer exit()
 			case "profiles", "save", "delete":
 				val, problem = v.update(op, p)
+			case "parse":
+				// Read a share link into the editable fields so the dashboard
+				// can show it and let every value be changed afterwards.
+				fields, err := engine.Inspect(p.Link)
+				if err != nil {
+					problem = err
+				} else {
+					val = fields
+				}
 			default:
 				http.NotFound(w, r)
 				return

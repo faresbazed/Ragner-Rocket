@@ -1,14 +1,21 @@
 package engine
 
 import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type dict = map[string]any
@@ -26,6 +33,11 @@ type peer struct {
 	ed                                         int
 	settings                                   dict
 	headers                                    http.Header
+	// A profile may ask to trust the certificate the server presents, which
+	// Xray now expresses as a pinned certificate rather than allowInsecure.
+	insecure   bool
+	pinned     string
+	verifyName string
 }
 
 const maxLink = 65536
@@ -107,10 +119,12 @@ func parseLink(link string) (peer, error) {
 	default:
 		return peer{}, errors.New("use an Xray link with security=none, tls or reality")
 	}
-	if q.Has("allowInsecure") || q.Has("insecure") {
-		// Xray removed the option in v25; a self-signed server cannot be
-		// accepted silently, so say what to do instead of failing later.
-		return peer{}, errors.New("this link sets allowInsecure, which Xray no longer supports; use a valid certificate or reality")
+	// Xray removed allowInsecure. Keep the intent so an imported link still
+	// connects: the certificate the server presents is pinned instead.
+	for _, key := range []string{"allowInsecure", "insecure"} {
+		if q.Has(key) {
+			p.insecure = p.insecure || q.Get(key) == "" || truthy(q.Get(key))
+		}
 	}
 	// Some generators double-encode the leading slash (path=%252Froute).
 	// ParseQuery removes one layer, leaving %2Froute, which Xray would send as
@@ -360,6 +374,12 @@ func (p peer) stream() dict {
 		if p.fp != "" {
 			tls["fingerprint"] = p.fp
 		}
+		if p.verifyName != "" {
+			tls["verifyPeerCertByName"] = p.verifyName
+		}
+		if p.pinned != "" {
+			tls["pinnedPeerCertSha256"] = p.pinned
+		}
 		s["security"] = "tls"
 		s["tlsSettings"] = tls
 	}
@@ -424,7 +444,300 @@ func (p peer) config(port int, target string, allowUDP bool) []byte {
 		settings[k] = v
 	}
 	out := dict{"protocol": p.protocol, "settings": settings, "streamSettings": p.stream()}
-	c := dict{"log": dict{"loglevel": "none"}, "inbounds": []dict{{"listen": "127.0.0.1", "port": port, "protocol": "socks", "settings": dict{"auth": "noauth", "udp": allowUDP, "ip": "127.0.0.1"}}}, "outbounds": []dict{out}}
+	c := dict{"log": dict{"loglevel": "warning"}, "inbounds": []dict{{"listen": "127.0.0.1", "port": port, "protocol": "socks", "settings": dict{"auth": "noauth", "udp": allowUDP, "ip": "127.0.0.1"}}}, "outbounds": []dict{out}}
 	b, _ := json.Marshal(c)
 	return b
+}
+
+// peerFor builds the outbound for this profile: the manual fields when no
+// share link is given, otherwise the link with every filled manual field
+// applied on top. Nothing is normalised away, so a deliberate mismatch between
+// the server name and the certificate survives to the core.
+func (p Profile) peerFor() (peer, error) {
+	q, err := parseLink(p.Link)
+	if strings.TrimSpace(p.Link) == "" {
+		q, err = manualPeer(p)
+	}
+	if err != nil {
+		return q, err
+	}
+	q.override(p)
+	if err := q.normalize(); err != nil {
+		return q, err
+	}
+	return q, nil
+}
+
+// override applies the manual fields over whatever the link specified. An
+// empty field leaves the link's value alone.
+func (q *peer) override(p Profile) {
+	if v := strings.TrimSpace(p.SNI); v != "" && q.secure {
+		q.sni = v
+	}
+	if v := strings.TrimSpace(p.HostHeader); v != "" {
+		q.wsHost = v
+	}
+	if v := strings.TrimSpace(p.Path); v != "" {
+		q.path = v
+	}
+	if v := strings.TrimSpace(p.ALPN); v != "" {
+		q.alpn = splitList(v)
+	}
+	if v := strings.TrimSpace(p.FP); v != "" {
+		q.fp = v
+	}
+	if v := strings.TrimSpace(p.Flow); v != "" {
+		q.flow = v
+		if q.flow == "none" {
+			q.flow = ""
+		}
+		if _, ok := q.settings["flow"]; ok {
+			q.settings["flow"] = q.flow
+		}
+	}
+	if v := strings.TrimSpace(p.ServiceName); v != "" {
+		q.service = v
+	}
+	if v := strings.TrimSpace(p.PBK); v != "" {
+		q.pubkey = v
+	}
+	if v := strings.TrimSpace(p.SID); v != "" {
+		q.shortID = v
+	}
+	if v := strings.TrimSpace(p.SPX); v != "" {
+		q.spiderX = v
+	}
+	if v := strings.TrimSpace(p.VerifyName); v != "" {
+		q.verifyName = v
+	}
+	if p.AllowInsecure {
+		q.insecure = true
+	}
+}
+
+// manualPeer builds an outbound from fields typed into the dashboard.
+func manualPeer(p Profile) (peer, error) {
+	host := strings.TrimSpace(p.ServerHost)
+	if host == "" || !validHost(host) {
+		return peer{}, errors.New("enter the server address")
+	}
+	if !validPort(p.ServerPort) {
+		return peer{}, errors.New("enter the server port")
+	}
+	q := peer{
+		protocol:   strings.ToLower(strings.TrimSpace(p.Proto)),
+		host:       host,
+		port:       p.ServerPort,
+		network:    strings.ToLower(strings.TrimSpace(p.Network)),
+		wsHost:     strings.TrimSpace(p.HostHeader),
+		path:       strings.TrimSpace(p.Path),
+		sni:        strings.TrimSpace(p.SNI),
+		fp:         strings.TrimSpace(p.FP),
+		flow:       strings.TrimSpace(p.Flow),
+		service:    strings.TrimSpace(p.ServiceName),
+		pubkey:     strings.TrimSpace(p.PBK),
+		shortID:    strings.TrimSpace(p.SID),
+		spiderX:    strings.TrimSpace(p.SPX),
+		alpn:       splitList(p.ALPN),
+		insecure:   p.AllowInsecure,
+		verifyName: strings.TrimSpace(p.VerifyName),
+	}
+	if q.flow == "none" {
+		q.flow = ""
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Security)) {
+	case "", "none":
+	case "tls":
+		q.secure = true
+	case "reality":
+		q.secure, q.reality = true, true
+	default:
+		return peer{}, errors.New("choose security none, tls or reality")
+	}
+	credential := strings.TrimSpace(p.UUID)
+	switch q.protocol {
+	case "vless":
+		if credential == "" {
+			return peer{}, errors.New("enter the VLESS UUID")
+		}
+		encryption := strings.TrimSpace(p.Encryption)
+		if encryption == "" {
+			encryption = "none"
+		}
+		if encryption != "none" && !validEncryption(encryption) {
+			return peer{}, errors.New("the encryption value is not valid")
+		}
+		q.settings = dict{"id": credential, "encryption": encryption, "flow": q.flow}
+	case "vmess":
+		if credential == "" {
+			return peer{}, errors.New("enter the VMess UUID")
+		}
+		q.settings = dict{"id": credential, "security": "auto"}
+	case "trojan":
+		if credential == "" {
+			return peer{}, errors.New("enter the Trojan password")
+		}
+		q.settings = dict{"password": credential}
+	case "ss", "shadowsocks":
+		method, password, err := shadowsocksCredentials(credential)
+		if err != nil {
+			return peer{}, err
+		}
+		q.protocol = "shadowsocks"
+		q.settings = dict{"method": method, "password": password}
+	case "socks", "http":
+		q.settings = dict{}
+		if user, pass, ok := strings.Cut(credential, ":"); ok && user != "" && pass != "" {
+			q.settings = dict{"user": user, "pass": pass}
+		}
+	default:
+		return peer{}, errors.New("choose VLESS, VMess, Trojan, Shadowsocks, SOCKS or HTTP")
+	}
+	return q, nil
+}
+
+// Inspect turns a share link into the editable fields of a profile, so the
+// dashboard can show what a link contains and let it be changed afterwards.
+func Inspect(link string) (map[string]any, error) {
+	p, err := parseLink(link)
+	if err != nil {
+		return nil, err
+	}
+	security := "none"
+	switch {
+	case p.reality:
+		security = "reality"
+	case p.secure:
+		security = "tls"
+	}
+	return map[string]any{
+		"proto":         p.protocol,
+		"serverHost":    p.host,
+		"serverPort":    p.port,
+		"uuid":          credential(p),
+		"encryption":    text(p.settings["encryption"]),
+		"network":       p.network,
+		"path":          p.path,
+		"hostHeader":    p.wsHost,
+		"sni":           p.sni,
+		"security":      security,
+		"alpn":          strings.Join(p.alpn, ","),
+		"fp":            p.fp,
+		"flow":          p.flow,
+		"serviceName":   p.service,
+		"pbk":           p.pubkey,
+		"sid":           p.shortID,
+		"spx":           p.spiderX,
+		"allowInsecure": p.insecure,
+	}, nil
+}
+
+func text(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+// credential returns the secret a profile signs in with, in the form the
+// matching manual field expects.
+func credential(p peer) string {
+	switch p.protocol {
+	case "vless", "vmess":
+		return text(p.settings["id"])
+	case "trojan":
+		return text(p.settings["password"])
+	case "shadowsocks":
+		return text(p.settings["method"]) + ":" + text(p.settings["password"])
+	case "socks", "http":
+		user, pass := text(p.settings["user"]), text(p.settings["pass"])
+		if user == "" {
+			return ""
+		}
+		return user + ":" + pass
+	}
+	return ""
+}
+
+// pinCertificate reads the certificate the server presents and returns the
+// SHA-256 Xray pins. This is the behaviour allowInsecure had before Xray
+// removed it: the connection is trusted as presented, with no name check.
+func pinCertificate(ctx context.Context, p peer) (string, error) {
+	name := p.sni
+	if name == "" {
+		name = p.host
+	}
+	protos := p.alpn
+	if len(protos) == 0 {
+		protos = []string{"http/1.1"}
+	}
+	d := &tls.Dialer{
+		Config:    &tls.Config{ServerName: name, InsecureSkipVerify: true, NextProtos: protos},
+		NetDialer: &net.Dialer{Timeout: 8 * time.Second},
+	}
+	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(p.host, strconv.Itoa(p.port)))
+	if err != nil {
+		return "", fmt.Errorf("%s:%d did not answer with TLS: %w", p.host, p.port, err)
+	}
+	defer conn.Close()
+	tc, ok := conn.(*tls.Conn)
+	if !ok {
+		return "", errors.New("the server did not answer with TLS")
+	}
+	certs := tc.ConnectionState().PeerCertificates
+	if len(certs) == 0 {
+		return "", errors.New("the server presented no certificate")
+	}
+	sum := sha256.Sum256(certs[0].Raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// checkCertificate proves the server certificate against the profile before the
+// tunnel starts. Xray reports the same failure only after the local proxy is
+// listening, which is why a broken profile used to look connected.
+func checkCertificate(ctx context.Context, p peer) error {
+	if !p.secure || p.reality || p.insecure || p.pinned != "" {
+		return nil
+	}
+	name := p.verifyName
+	if name == "" {
+		name = p.sni
+	}
+	if name == "" {
+		name = p.host
+	}
+	protos := p.alpn
+	if len(protos) == 0 {
+		protos = []string{"http/1.1"}
+	}
+	// A separate verification name means the name on the wire and the name the
+	// certificate is checked against differ, so the chain is checked here and
+	// the name afterwards.
+	config := &tls.Config{ServerName: name, NextProtos: protos}
+	if p.verifyName != "" {
+		config.InsecureSkipVerify = true
+	}
+	d := &tls.Dialer{Config: config, NetDialer: &net.Dialer{Timeout: 8 * time.Second}}
+	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(p.host, strconv.Itoa(p.port)))
+	if err != nil {
+		return fmt.Errorf("the server certificate was rejected: %w. Set Verify certificate as, or turn on Allow insecure", err)
+	}
+	defer conn.Close()
+	if p.verifyName == "" {
+		return nil
+	}
+	tc, ok := conn.(*tls.Conn)
+	if !ok {
+		return errors.New("the server did not answer with TLS")
+	}
+	state := tc.ConnectionState()
+	if len(state.PeerCertificates) == 0 {
+		return errors.New("the server presented no certificate")
+	}
+	pool := x509.NewCertPool()
+	for _, extra := range state.PeerCertificates[1:] {
+		pool.AddCert(extra)
+	}
+	if _, err := state.PeerCertificates[0].Verify(x509.VerifyOptions{DNSName: p.verifyName, Intermediates: pool}); err != nil {
+		return fmt.Errorf("the certificate does not cover %s: %w. Turn on Allow insecure to connect anyway", p.verifyName, err)
+	}
+	return nil
 }

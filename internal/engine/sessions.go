@@ -42,6 +42,16 @@ type laneRun struct {
 	*scope
 	health, ping probe
 	udpEndpoint  string
+	stderr       *ring
+}
+
+// diagnostic returns the tail of the last engine output, so a failure can say
+// what the core actually reported instead of only that it failed.
+func (r *laneRun) diagnostic() string {
+	if r.stderr == nil {
+		return ""
+	}
+	return r.stderr.tail()
 }
 
 // A session retains its identity and counters across attempts. Only the

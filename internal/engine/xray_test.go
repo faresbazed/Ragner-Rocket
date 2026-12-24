@@ -141,7 +141,6 @@ func TestXrayLinkRejects(t *testing.T) {
 	for name, link := range map[string]string{
 		"h2-transport":        "vless://" + id + "@node.example.org:443?type=h2&security=tls&path=/h2",
 		"quic-transport":      "vless://" + id + "@node.example.org:443?type=quic&security=tls",
-		"allow-insecure":      "vless://" + id + "@node.example.org:443?type=ws&security=tls&allowInsecure=1",
 		"reality-on-ws":       "vless://" + id + "@node.example.org:443?type=ws&security=reality&pbk=" + realityKey,
 		"reality-no-key":      "vless://" + id + "@node.example.org:443?type=tcp&security=reality",
 		"vision-on-ws":        "vless://" + id + "@node.example.org:443?type=ws&security=tls&flow=xtls-rprx-vision",
@@ -188,5 +187,83 @@ func validateXray(t *testing.T, name string, cfg []byte) {
 	cmd.Stdin = bytes.NewReader(cfg)
 	if b, err := cmd.CombinedOutput(); err != nil {
 		t.Errorf("Xray refused the %s config: %v, %s", name, err, b)
+	}
+}
+
+// A profile can be built without a share link, and the manual fields are used
+// exactly as entered so a deliberate name mismatch reaches the core.
+func TestManualXrayProfile(t *testing.T) {
+	p := Profile{
+		Mode: "xray", Port: 1080, Sessions: 1,
+		Proto: "vless", ServerHost: "fares.cc.cd", ServerPort: 443, UUID: id,
+		Network: "ws", Path: "/ragnar-vless", HostHeader: "fares.cc.cd",
+		SNI: "pubgmobile.com", Security: "tls", FP: "chrome", ALPN: "http/1.1",
+		AllowInsecure: true,
+	}
+	q, err := prepare(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !q.peer.secure || !q.peer.insecure {
+		t.Fatalf("manual profile lost its TLS or insecure intent: %+v", q.peer)
+	}
+	if q.peer.sni != "pubgmobile.com" || q.peer.wsHost != "fares.cc.cd" || q.peer.path != "/ragnar-vless" {
+		t.Fatalf("manual fields were not used as entered: %+v", q.peer)
+	}
+	if q.peer.fp != "chrome" || len(q.peer.alpn) != 1 || q.peer.alpn[0] != "http/1.1" {
+		t.Fatalf("manual TLS options were dropped: %+v", q.peer)
+	}
+	cfg := q.peer.config(34001, "127.0.0.1:34002", true)
+	if !bytes.Contains(cfg, []byte(`"serverName":"pubgmobile.com"`)) {
+		t.Fatalf("the server name is missing from the outbound: %s", cfg)
+	}
+	validateXray(t, "manual", cfg)
+}
+
+// Verify name and pin are the two certificate checks Xray still has, and they
+// are what the allow insecure toggle uses now that allowInsecure is gone.
+func TestXrayCertificateChecks(t *testing.T) {
+	link := "vless://" + id + "@fares.cc.cd:443?security=tls&type=ws&path=/ragnar-vless&host=fares.cc.cd&sni=pubgmobile.com"
+	q, err := prepare(Profile{Mode: "xray", Port: 1080, Sessions: 1, Link: link, VerifyName: "fares.cc.cd"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := q.peer.config(34001, "127.0.0.1:34002", true)
+	if !bytes.Contains(cfg, []byte(`"verifyPeerCertByName":"fares.cc.cd"`)) {
+		t.Fatalf("the verify name is missing: %s", cfg)
+	}
+	validateXray(t, "verify-name", cfg)
+
+	q.peer.pinned = strings.Repeat("a", 64)
+	cfg = q.peer.config(34001, "127.0.0.1:34002", true)
+	if !bytes.Contains(cfg, []byte(`"pinnedPeerCertSha256":"`)) {
+		t.Fatalf("the pin is missing: %s", cfg)
+	}
+	validateXray(t, "pinned", cfg)
+}
+
+// A link that asks for allowInsecure is still accepted: the intent is kept and
+// satisfied by pinning, rather than refused at parse time.
+func TestInsecureLinkIsImported(t *testing.T) {
+	link := "vless://" + id + "@fares.cc.cd:443?security=tls&type=ws&path=%252fragnar-vless&host=fares.cc.cd&fp=chrome&sni=pubgmobile.com&alpn=http%2f1.1&allowInsecure=1"
+	q, err := prepare(Profile{Mode: "xray", Port: 1080, Sessions: 1, Link: link})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !q.peer.insecure {
+		t.Fatal("the link's allowInsecure was dropped")
+	}
+	fields, err := Inspect(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fields["sni"] != "pubgmobile.com" || fields["path"] != "/ragnar-vless" || fields["serverPort"] != 443 {
+		t.Fatalf("unexpected imported fields: %v", fields)
+	}
+	if fields["allowInsecure"] != true || fields["security"] != "tls" || fields["network"] != "ws" {
+		t.Fatalf("imported flags are wrong: %v", fields)
+	}
+	if fields["uuid"] != id {
+		t.Fatalf("imported credential is wrong: %v", fields["uuid"])
 	}
 }

@@ -17,6 +17,7 @@ let state = 'loading',
   info = {},
   saved = [],
   selected = '',
+  selectedID = '',
   last = null,
   knownError = '',
   busy = false,
@@ -148,6 +149,7 @@ function configure() {
     ssh = slow || mode === 'slipstream-ssh' || (!xr && !local && !slip);
   remembered[radio('protocol').value] = mode;
   display('linkRow', xr);
+  display('manualRow', xr);
   display('dnsRows', slow || slip);
   display('keyRow', slow);
   display('certRow', slip);
@@ -275,8 +277,9 @@ $('certFile').onchange = async () => {
 
 function collect(check) {
   const p = { mode: $('transport').value, vpn: radio('routing').value === 'vpn', name: selected };
-  for (const el of form.querySelectorAll('input[id], textarea, #tls')) {
-    if (el.closest('[hidden]') || el.type === 'file' || el.type === 'range') continue;
+  for (const el of form.querySelectorAll('input[id], textarea, select[id]')) {
+    if (el.closest('[hidden]') || el.type === 'file' || el.type === 'range' || el.id === 'transport')
+      continue;
     if (el.type === 'checkbox') {
       p[el.id] = el.checked;
       continue;
@@ -304,15 +307,52 @@ function collect(check) {
   }
   return p;
 }
+// fill writes a profile's fields into the form without touching the mode, so
+// an imported link lands in the same fields a manual entry would use.
+function fill(p) {
+  for (const [key, value] of Object.entries(p)) {
+    const el = $(key);
+    if (!el || el.type === 'file' || el.type === 'range') continue;
+    if (el.type === 'checkbox') {
+      el.checked = !!value;
+      continue;
+    }
+    el.value = Array.isArray(value) ? value.join('\n') : value;
+  }
+  updateRouting();
+}
+$('import').onclick = async () => {
+  let text = '';
+  try {
+    text = (android ? await api('paste') : await navigator.clipboard.readText()).trim();
+  } catch {
+    text = '';
+  }
+  if (!text) text = $('link').value.trim();
+  if (!text) {
+    $('link').focus();
+    return notice('Copy a share link first, then press Fill from link.');
+  }
+  try {
+    $('link').value = text;
+    fill(await api('parse', { link: text }));
+    $('manual').open = true;
+    notice('Details filled in. Check them, then Connect or Save profile.', true);
+  } catch (error) {
+    notice(error.message);
+  }
+};
 function load(p = {}) {
   form.reset();
   selected = p.name || '';
+  selectedID = p.id || '';
   $('heading').textContent = selected || 'Connection setup';
   document.querySelectorAll('[data-reveal]').forEach((button) => reveal(button, false));
   if (p.mode) {
     radio('protocol').value = Object.keys(transports).find((k) => Object.prototype.hasOwnProperty.call(transports[k], p.mode));
     radio('routing').value = p.vpn ? 'vpn' : 'proxy';
-    for (const el of form.querySelectorAll('input[id], textarea, #tls')) {
+    for (const el of form.querySelectorAll('input[id], textarea, select[id]')) {
+      if (el.id === 'transport') continue;
       if (el.type === 'checkbox') {
         el.checked = !!p[el.id];
         continue;
@@ -432,9 +472,10 @@ function library() {
         `Remove “${p.name}” from this device?`,
         'Delete profile',
         async () => {
-          profiles(await api('delete', { name: p.name }));
+          profiles(await api('delete', { id: p.id, name: p.name }));
           if (selected === p.name) {
             selected = '';
+            selectedID = '';
             $('heading').textContent = 'Connection setup';
           }
           library();
@@ -472,10 +513,13 @@ $('saveForm').onsubmit = async (e) => {
   const p = collect(false);
   if (!p) return;
   p.name = $('name').value.trim();
+  p.id = selectedID;
   $('saveButton').disabled = true;
   try {
-    profiles(await api('save', p));
+    const list = await api('save', p);
+    profiles(list);
     selected = p.name;
+    selectedID = (list.find((q) => q.name === p.name) || {}).id || selectedID;
     $('heading').textContent = selected;
     $('modal').close();
     notice('Profile saved.', true);

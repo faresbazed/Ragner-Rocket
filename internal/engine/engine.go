@@ -42,6 +42,29 @@ type Profile struct {
 	Payload       string   `json:"payload"`
 	Proxy         string   `json:"proxy"`
 	Endpoints     []string `json:"endpoints"`
+
+	// Manual Xray fields. A profile can be built without a share link, and
+	// every field here overrides the same value parsed from one. They are
+	// passed through exactly as entered: a server name that does not match
+	// the certificate is a deliberate choice, not a mistake to correct.
+	Proto         string `json:"proto"`
+	ServerHost    string `json:"serverHost"`
+	ServerPort    int    `json:"serverPort"`
+	UUID          string `json:"uuid"`
+	Encryption    string `json:"encryption"`
+	Network       string `json:"network"`
+	Path          string `json:"path"`
+	HostHeader    string `json:"hostHeader"`
+	Security      string `json:"security"`
+	ALPN          string `json:"alpn"`
+	FP            string `json:"fp"`
+	Flow          string `json:"flow"`
+	ServiceName   string `json:"serviceName"`
+	PBK           string `json:"pbk"`
+	SID           string `json:"sid"`
+	SPX           string `json:"spx"`
+	VerifyName    string `json:"verifyName"`
+	AllowInsecure bool   `json:"allowInsecure"`
 }
 
 // UpstreamHosts returns only the first hop resolved on this machine. The VPN
@@ -61,7 +84,7 @@ func (p Profile) UpstreamHosts() []string {
 		}
 		host = u.Hostname()
 	} else if p.Mode == "xray" {
-		peer, err := parseLink(p.Link)
+		peer, err := p.peerFor()
 		if err != nil {
 			return nil
 		}
@@ -241,12 +264,9 @@ func prepare(p Profile) (plan, error) {
 		}
 	}
 	if q.xray {
-		peer, e := parseLink(p.Link)
+		peer, e := p.peerFor()
 		if e != nil {
 			return q, e
-		}
-		if p.SNI != "" && peer.secure {
-			peer.sni = p.SNI
 		}
 		if p.Payload != "" && peer.network != "ws" && peer.network != "xhttp" && peer.network != "splithttp" {
 			return q, errors.New("Xray HTTP headers require a WebSocket or XHTTP link")
@@ -387,6 +407,24 @@ func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string)
 			}
 			r.watch(func() { aggregate.Forward(r.ctx, ln, dial, target) })
 			relay = local(ln.Addr().(*net.TCPAddr).Port)
+		}
+		// Xray would reject a certificate the profile cannot accept only after
+		// the local proxy is already up, which looks like a working connection.
+		// Check the certificate first so the real reason is reported.
+		if i == 0 && q.proxy == nil && !q.dns && !q.slip {
+			if e := checkCertificate(ctx, q.peer); e != nil {
+				return nil, e
+			}
+		}
+		// An insecure profile trusts whatever certificate the server presents.
+		// Xray no longer has allowInsecure, so read the certificate here and
+		// pin it, which is the same thing without a name check.
+		if q.peer.insecure && q.peer.secure && !q.peer.reality && q.peer.pinned == "" {
+			pin, e := pinCertificate(ctx, q.peer)
+			if e != nil {
+				return nil, fmt.Errorf("cannot read the server certificate: %w", e)
+			}
+			q.peer.pinned = pin
 		}
 		endpoint, e = r.launch(ctx, "xray", func(port int) ([]string, []byte) {
 			return []string{"run", "-format", "json", "-c", "stdin:"}, q.peer.config(port, relay, q.allowsUDP())
