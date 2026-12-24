@@ -555,6 +555,14 @@ function load(p = {}) {
   $('modal').close();
   notice('');
 }
+// Every saved profile gets an identity on the page, so both platforms can mark
+// which one is in use and pin a learned key into it.
+function newProfileId() {
+  const bytes = new Uint8Array(6);
+  if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
 function profiles(list) {
   saved = list || [];
   $('count').textContent = saved.length;
@@ -706,7 +714,7 @@ $('saveForm').onsubmit = async (e) => {
   const p = collect(false);
   if (!p) return;
   p.name = $('name').value.trim();
-  p.id = selectedID;
+  p.id = selectedID || newProfileId();
   $('saveButton').disabled = true;
   try {
     const list = await api('save', p);
