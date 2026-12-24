@@ -67,7 +67,9 @@
           <button type="button" class="accent" id="save">
             <i data-icon="bookmark"></i>Save profile
           </button>
+          <button type="button" class="accent" id="pingSessions" hidden>Ping all sessions</button>
         </div>
+        <p id="sessionStatus" role="status" hidden></p>
         <fieldset id="options" disabled>
           <div class="block">
             <div class="label" id="protocolLabel">Protocol</div>
@@ -103,7 +105,7 @@
               <input
                 type="password"
                 id="link"
-                placeholder="vless://, vmess://, trojan:// or ss://"
+                placeholder="vless://, vmess://, trojan://, ss://, socks:// or http://"
                 spellcheck="false"
                 autocomplete="off"
                 required
@@ -121,10 +123,11 @@
                 ><input id="ns" placeholder="t.example.com" spellcheck="false" required />
               </div>
               <div>
-                <label for="resolver">DNS resolver</label
-                ><input id="resolver" placeholder="IP:port" spellcheck="false" required />
+                <label for="resolver">DNS resolvers</label
+                ><input id="resolver" placeholder="IP:port" aria-describedby="resolverHint" spellcheck="false" required />
               </div>
             </div>
+            <p class="hint" id="resolverHint">Separate resolvers with commas to rotate them across sessions.</p>
             <div id="keyRow" class="block">
               <label for="pubkey">SlowDNS public key</label
               ><input id="pubkey" placeholder="64 hexadecimal characters" spellcheck="false" required />
@@ -280,10 +283,25 @@
             </div>
           </details>
         </fieldset>
+        <label class="autoCheck"><input type="checkbox" id="autoPing" disabled />Auto-ping sessions</label>
+        <ol id="lanes" aria-label="Session details" hidden></ol>
+        <template id="laneTemplate">
+          <li>
+            <div class="laneInfo">
+              <strong></strong> <span class="laneState"></span>
+              <span class="laneResolver"></span>
+            </div>
+            <div class="laneRates">
+              <span><i data-icon="arrow-down"></i><span class="laneDown" aria-label="Download"></span></span>
+              <span><i data-icon="arrow-up"></i><span class="laneUp" aria-label="Upload"></span></span>
+            </div>
+            <button type="button" class="quiet lanePing">Ping<span class="latency"></span></button>
+          </li>
+        </template>
       </form>
     </main>
     <footer class="container">
-      <span id="sessionStatus"></span><span>Ragnar-Rocket <span id="version"></span></span>
+      <span id="activity"></span><span>Ragnar-Rocket <span id="version"></span></span>
     </footer>
     <div id="notice" hidden>
       <i data-icon="circle-alert"></i><span role="alert" id="message"></span
@@ -295,6 +313,10 @@
         <button id="close" class="icon" aria-label="Close"><i data-icon="x"></i></button>
       </div>
       <div id="library" hidden>
+        <div id="profileChecks">
+          <button class="accent" id="pingProfiles">Ping all profiles</button>
+          <p class="hint">Checks the first hop only, without connecting the profile.</p>
+        </div>
         <div id="list"></div>
         <button class="primary" id="new"><i data-icon="plus"></i>New connection</button>
       </div>
@@ -328,6 +350,11 @@
         <p>
           Start with one. Additional sessions distribute separate TCP connections. They use more
           resources and count toward your server limits. A single download stream stays on one session.
+          If a session drops, it reconnects independently. Streams on that session may need to reconnect.
+        </p>
+        <p>
+          Ping a session to check its latency or turn on auto-ping for regular checks. Xray pings use connectivitycheck.gstatic.com through the session. Green is below
+          180 ms, amber is 180–399 ms, and red is 400 ms or more or a timeout.
         </p>
         <h3>Routing</h3>
         <p id="routeGuide">

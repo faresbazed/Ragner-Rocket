@@ -1,6 +1,6 @@
 # Ragnar-Rocket for Android
 
-[Download v0.3.0](https://github.com/faresbazed/Ragner-Rocket/releases/tag/v0.3.0) while signed in to GitHub. The single APK supports 64-bit ARM (arm64-v8a) and x86-64 Android 8.0 or newer. Use an up-to-date Android System WebView. No root or external tunnel apps are needed for the bundled transports.
+For the session dashboard, use the 0.3.1 build below. For the previous version, [download v0.3.0](https://github.com/faresbazed/Ragner-Rocket/releases/tag/v0.3.0) while signed in to GitHub. The single APK supports 64-bit ARM (arm64-v8a) and x86-64 Android 8.0 or newer. Use an up-to-date Android System WebView. No root or external tunnel apps are needed for the bundled transports.
 
 1. Download **ragnar-rocket-android.apk**, open it, and if prompted allow that browser or file manager to install the APK. The release also contains a SHA-256 file.
 2. Select the protocol and transport using the [server settings table](../README.md#connect-on-windows). Paste an Xray link, or enter your SSH details and the server operator’s SSH host key fingerprint. SlowDNS and Slipstream require matching server configurations. The certificate picker accepts PEM or DER. Start with one session.
@@ -13,7 +13,9 @@
 
 Android's foreground VpnService installs IPv4 and IPv6 default routes. The app excludes its own UID, including child engines, to prevent the tunnel from capturing its own upstream connections. Initial server lookups use the underlying network. A gVisor network stack forwards TCP to the shared loopback SOCKS5 pool. The adapter answers DNS on UDP and TCP port 53 via authenticated HTTPS to Cloudflare (1.1.1.1:443) through that pool. Other UDP is unsupported. Apps using their own encrypted DNS can still send TCP through the VPN. There is no kill switch: Android restores normal routes when the VPN stops.
 
-As on Windows, 1–32 sessions distribute separate streams. A single stream stays on one session. Phones may impose tighter memory, process or battery limits, especially with two engines per session in chained modes. If an engine exits the pool stops. Reconnect after a dropped tunnel or network change. See [advanced settings](../README.md#advanced-settings) for supported links, proxy ordering, SNI, HTTP Upgrade and transport restrictions.
+Choose 1–32 sessions. Each new TCP stream goes to one online session. In **DNS resolvers**, enter comma-separated addresses to rotate them across sessions. A failed session retries with backoff while other streams continue. If all sessions go offline after startup, the VPN stays attached while they reconnect. Tap **Disconnect** to stop retries and restore normal routes. Phones may impose tighter memory, process or battery limits, especially in chained modes.
+
+The dashboard shows the transport, online and reconnecting counts, and upload and download rates for each session and the whole profile. Tap **Ping** on a session, **Ping all sessions**, or enable **Auto-ping sessions**. While disconnected, **Profiles → Ping all profiles** measures first-hop reachability. See [sessions and latency](../README.md#sessions-and-latency) for probe types and colours and [advanced settings](../README.md#advanced-settings) for transport restrictions.
 
 ## Building the APK
 

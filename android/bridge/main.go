@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/faresbazed/Ragner-Rocket/android/tunnel"
@@ -84,6 +85,42 @@ func RRAttach(fd C.int) *C.char {
 	}
 	session.vpn = vpn
 	return nil
+}
+
+//export RRPing
+func RRPing(id C.int) C.int {
+	session.Lock()
+	defer session.Unlock()
+	if session.run == nil || session.run.Ping(int(id)) != nil {
+		return 0
+	}
+	return 1
+}
+
+//export RRAutoPing
+func RRAutoPing(enabled C.int) C.int {
+	session.Lock()
+	defer session.Unlock()
+	if session.run == nil {
+		return 0
+	}
+	session.run.SetAutoPing(enabled != 0)
+	return 1
+}
+
+//export RRPingProfile
+func RRPingProfile(data unsafe.Pointer, size C.int) C.longlong {
+	var p engine.Profile
+	if json.Unmarshal(C.GoBytes(data, size), &p) != nil {
+		return -1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	ms, err := engine.PingProfile(ctx, p)
+	if err != nil {
+		return -1
+	}
+	return C.longlong(ms)
 }
 
 //export RRStats

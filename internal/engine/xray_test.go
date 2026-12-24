@@ -103,13 +103,13 @@ func TestXrayLinks(t *testing.T) {
 			}},
 		{name: "socks-outbound", link: "socks://user:pass@node.example.org:1080", network: "tcp",
 			check: func(t *testing.T, p peer) {
-				if p.protocol != "socks" {
+				if p.protocol != "socks" || p.settings["user"] != "user" || p.settings["pass"] != "pass" {
 					t.Fatalf("unexpected SOCKS parse: %+v", p)
 				}
 			}},
 		{name: "http-outbound", link: "http://user:pass@node.example.org:8080", network: "tcp",
 			check: func(t *testing.T, p peer) {
-				if p.protocol != "http" {
+				if p.protocol != "http" || p.settings["user"] != "user" || p.settings["pass"] != "pass" {
 					t.Fatalf("unexpected HTTP parse: %+v", p)
 				}
 			}},

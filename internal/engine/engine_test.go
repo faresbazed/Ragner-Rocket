@@ -142,6 +142,11 @@ func TestSSHSessionPool(t *testing.T) {
 	if s := r.Stats(); s.Up != 16 || s.Down != 20 || !s.Running {
 		t.Fatalf("stats: %+v", s)
 	}
+	for _, lane := range r.Stats().Lanes {
+		if lane.Up != 8 || lane.Down != 10 || lane.State != "online" {
+			t.Fatalf("per-session traffic: %+v", lane)
+		}
+	}
 	c := dial(t, p.Port, "example.invalid:443")
 	r.Close()
 	if _, e := c.Read(make([]byte, 1)); e == nil {

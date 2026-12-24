@@ -253,12 +253,13 @@ func sshTLSMode(q plan) string {
 	}
 }
 
-func (r *Run) openSSH(ctx context.Context, q plan, dialTarget, sshTarget string, dial aggregate.Dial) (aggregate.Dial, error) {
+func (r *laneRun) openSSH(ctx context.Context, q plan, dialTarget, sshTarget string, dial aggregate.Dial) (aggregate.Dial, error) {
 	raw, err := dial(ctx, dialTarget)
 	if err != nil {
 		return nil, errors.New("cannot reach the SSH server or proxy")
 	}
-	stop := context.AfterFunc(ctx, func() { raw.Close() })
+	socket := raw
+	stop := context.AfterFunc(ctx, func() { socket.Close() })
 	defer stop()
 	tlsMode := sshTLSMode(q)
 	if tlsMode == "on" {
@@ -321,5 +322,6 @@ func (r *Run) openSSH(ctx context.Context, q plan, dialTarget, sshTarget string,
 	client := ssh.NewClient(conn, chans, reqs)
 	r.watch(func() { <-r.ctx.Done(); raw.Close(); client.Close() })
 	r.watch(func() { client.Wait() })
+	r.health = r.sshProbe(client)
 	return func(ctx context.Context, addr string) (net.Conn, error) { return client.DialContext(ctx, "tcp", addr) }, nil
 }

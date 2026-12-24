@@ -15,8 +15,8 @@ import (
 
 func TestBootstrapAndConfig(t *testing.T) {
 	vmess := "vmess://" + base64.StdEncoding.EncodeToString([]byte(`{"add":"vmess.example.com","id":"private"}`)) + "#alice@private"
-	for _, mode := range []string{"xray", "ssh", "tls", "ws", "slowdns", "slowdns-xray", "slipstream", "slipstream-xray"} {
-		cfg, err := settings("/app/Ragnar-Rocket.exe", "/app/engines", 1080, mode, "dns.example.com:53", "https://alice:private@proxy.example.com:1080", vmess, "vless://private@x.example.com:443?type=ws#private")
+	for _, mode := range []string{"xray", "ssh", "tls", "ws", "slowdns", "slowdns-xray", "slipstream", "slipstream-ssh", "slipstream-xray"} {
+		cfg, err := settings("/app/Ragnar-Rocket.exe", "/app/engines", 1080, mode, "dns.example.com:53, 127.0.0.1, Backup.example.org:5353", "https://alice:private@proxy.example.com:1080", vmess, "vless://private@x.example.com:443?type=ws#private")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -25,7 +25,7 @@ func TestBootstrapAndConfig(t *testing.T) {
 		}
 		for _, host := range []string{"proxy.example.com", "vmess.example.com", "x.example.com"} {
 			isDNS := strings.HasPrefix(mode, "slowdns") || strings.HasPrefix(mode, "slipstream")
-			if bytes.Contains(cfg, []byte(host)) == isDNS || bytes.Contains(cfg, []byte("dns.example.com")) != isDNS {
+			if bytes.Contains(cfg, []byte(host)) == isDNS || bytes.Contains(cfg, []byte("dns.example.com")) != isDNS || bytes.Contains(cfg, []byte("backup.example.org")) != isDNS {
 				t.Fatalf("incorrect bootstrap names for %s (%s)", mode, host)
 			}
 		}

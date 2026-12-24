@@ -43,7 +43,7 @@ func binary(name string) (string, error) {
 
 type buildCommand func(int) ([]string, []byte)
 
-func (r *Run) launch(ctx context.Context, name string, build buildCommand, isSOCKS bool) (string, error) {
+func (r *laneRun) launch(ctx context.Context, name string, build buildCommand, isSOCKS bool) (string, error) {
 	path, err := binary(name)
 	if err != nil {
 		return "", err

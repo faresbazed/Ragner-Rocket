@@ -15,8 +15,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/faresbazed/Ragner-Rocket/internal/aggregate"
 )
@@ -26,6 +24,7 @@ type Profile struct {
 	Mode          string   `json:"mode"`
 	Port          int      `json:"port"`
 	Sessions      int      `json:"sessions"`
+	AutoPing      bool     `json:"autoPing"`
 	Link          string   `json:"link"`
 	NS            string   `json:"ns"`
 	Pubkey        string   `json:"pubkey"`
@@ -76,22 +75,6 @@ func (p Profile) UpstreamHosts() []string {
 	return []string{strings.TrimSuffix(strings.ToLower(host), ".")}
 }
 
-type Stats = aggregate.Stats
-
-type Run struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-	server aggregate.Server
-}
-
-func (r *Run) Close()                { r.cancel(); r.wg.Wait() }
-func (r *Run) Done() <-chan struct{} { return r.ctx.Done() }
-func (r *Run) Stats() Stats          { s := r.server.Stats(); s.Running = r.ctx.Err() == nil; return s }
-func (r *Run) watch(f func()) {
-	r.wg.Add(1)
-	go func() { defer r.wg.Done(); defer r.cancel(); f() }()
-}
 func listen(port int) (net.Listener, error) {
 	return net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 }
@@ -128,6 +111,7 @@ type plan struct {
 	dns, slip, ssh, xray bool
 	proxy                *url.URL
 	resolverFlag         string
+	resolvers            []resolver
 	certificate          []byte
 	peer                 peer
 }
@@ -213,21 +197,12 @@ func prepare(p Profile) (plan, error) {
 		if !validHost(q.NS) || net.ParseIP(q.NS) != nil || !strings.Contains(q.NS, ".") {
 			return q, errors.New("enter the DNS tunnel domain")
 		}
-		q.resolverFlag = "-udp"
-		if q.dns && strings.HasPrefix(p.Resolver, "https://") {
-			u, err := url.Parse(p.Resolver)
-			if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || !validHost(u.Hostname()) {
-				return q, errors.New("invalid HTTPS resolver URL")
-			}
-			q.resolverFlag = "-doh"
-		} else {
-			if validHost(p.Resolver) {
-				q.Resolver = net.JoinHostPort(p.Resolver, "53")
-			}
-			if !validEndpoint(q.Resolver) {
-				return q, errors.New("enter the resolver IP or host and optional port")
-			}
+		var err error
+		q.resolvers, err = parseResolvers(p.Resolver, q.dns)
+		if err != nil {
+			return q, err
 		}
+		q.Resolver, q.resolverFlag = q.resolvers[0].address, q.resolvers[0].flag
 		if q.dns {
 			b, e := hex.DecodeString(p.Pubkey)
 			if e != nil || len(b) != 32 {
@@ -279,8 +254,8 @@ func prepare(p Profile) (plan, error) {
 	return q, nil
 }
 
-// Start reserves the application listener first and exposes it only after
-// every lane has started. Cancellation or a child exit tears down the whole run.
+// Start reserves one SOCKS listener for the lifetime of the profile. The
+// engines behind it can be replaced independently of that listener.
 func Start(ctx context.Context, p Profile) (*Run, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -293,8 +268,7 @@ func Start(ctx context.Context, p Profile) (*Run, error) {
 	if err != nil {
 		return nil, fmt.Errorf("local port %d is unavailable", p.Port)
 	}
-	r := &Run{}
-	r.ctx, r.cancel = context.WithCancel(ctx)
+	r := &Run{scope: newScope(ctx)}
 	var certPath string
 	if q.slip {
 		// The CLI accepts the public server certificate only as a file. Re-encode
@@ -314,38 +288,23 @@ func Start(ctx context.Context, p Profile) (*Run, error) {
 		}
 		r.watch(func() { <-r.ctx.Done(); os.RemoveAll(dir) })
 	}
-	startup, done := context.WithTimeout(r.ctx, 50*time.Second)
-	defer done()
-	r.server.Lanes = make([]aggregate.Dial, q.Sessions)
-	var wg sync.WaitGroup
-	var fail sync.Once
-	for i := range q.Sessions {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			lane, e := r.startLane(startup, q, i, certPath)
-			if e != nil {
-				fail.Do(func() { err = fmt.Errorf("session %d: %w", i+1, e); r.cancel() })
-				return
-			}
-			r.server.Lanes[i] = lane
-		}()
-	}
-	wg.Wait()
-	if err == nil {
-		err = startup.Err()
-	}
-	if err != nil {
+	if err := r.startSessions(q, certPath); err != nil {
 		ln.Close()
 		r.Close()
 		return nil, err
 	}
+	r.server.LiveLanes = r.liveLanes
 	r.watch(func() { r.server.ServeContext(r.ctx, ln) })
 	return r, nil
 }
-func (r *Run) startLane(ctx context.Context, q plan, i int, certPath string) (aggregate.Dial, error) {
+
+func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string) (aggregate.Dial, error) {
 	dial := aggregate.Dial(aggregate.Direct)
 	if q.Mode == "local" {
+		r.health = socksProbe(q.Endpoints[i])
+		if err := r.health(ctx); err != nil {
+			return nil, errors.New("local SOCKS5 endpoint unavailable")
+		}
 		dial = aggregate.SOCKS(dial, q.Endpoints[i], "", "")
 	}
 	var endpoint string
@@ -361,11 +320,8 @@ func (r *Run) startLane(ctx context.Context, q plan, i int, certPath string) (ag
 			endpoint, err = r.launch(ctx, "slipstream-client", func(port int) ([]string, []byte) {
 				return []string{"--tcp-listen-host", "127.0.0.1", "--tcp-listen-port", strconv.Itoa(port), "--domain", q.NS, "--resolver", q.Resolver, "--cert", certPath}, nil
 			}, true)
-			if q.ssh {
-				dial = aggregate.SOCKS(dial, endpoint, "", "")
-			} else {
-				dial = aggregate.SOCKS(dial, endpoint, "", "")
-			}
+			r.health = socksProbe(endpoint)
+			dial = aggregate.SOCKS(dial, endpoint, "", "")
 		}
 		if err != nil {
 			return nil, err
@@ -411,7 +367,12 @@ func (r *Run) startLane(ctx context.Context, q plan, i int, certPath string) (ag
 		if e != nil {
 			return nil, e
 		}
-		return aggregate.SOCKS(aggregate.Direct, endpoint, "", ""), nil
+		if r.health == nil {
+			r.health = socksProbe(endpoint)
+		}
+		viaXray := aggregate.SOCKS(aggregate.Direct, endpoint, "", "")
+		r.ping = xrayProbe(viaXray)
+		return viaXray, nil
 	}
 	return dial, nil
 }

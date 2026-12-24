@@ -31,8 +31,10 @@ type Stats struct {
 }
 
 type Server struct {
-	Sessions         []string // legacy CLI
-	Lanes            []Dial
+	Sessions []string // legacy CLI
+	Lanes    []Dial
+	// LiveLanes snapshots ready sessions for a new connection only.
+	LiveLanes        func() []Dial
 	next             atomic.Uint64
 	active, down, up atomic.Int64
 }
@@ -64,7 +66,7 @@ func (s *Server) serve(ctx context.Context, ln net.Listener, target string) erro
 			lanes = append(lanes, SOCKS(Direct, addr, "", ""))
 		}
 	}
-	if len(lanes) == 0 {
+	if len(lanes) == 0 && s.LiveLanes == nil {
 		return errors.New("no sessions configured")
 	}
 	var wg sync.WaitGroup
@@ -107,6 +109,15 @@ func (s *Server) handle(ctx context.Context, c net.Conn, lanes []Dial, target st
 			return
 		}
 	}
+	if s.LiveLanes != nil {
+		lanes = s.LiveLanes()
+		if len(lanes) == 0 {
+			if target == "" {
+				reply(c, 5)
+			}
+			return
+		}
+	}
 	// Increment once per application stream, even when other goroutines
 	// are failing over concurrently; never retry after forwarding bytes.
 	start := int((s.next.Add(1) - 1) % uint64(len(lanes)))
@@ -135,6 +146,12 @@ func (s *Server) handle(ctx context.Context, c net.Conn, lanes []Dial, target st
 	defer upstream.Close()
 	drop := context.AfterFunc(ctx, func() { upstream.Close() })
 	defer drop()
+	// A retired session can return EOF even though the application has left
+	// its sending side open. Unblock both copies, including an idle client.
+	if scoped, ok := upstream.(interface{ SessionContext() context.Context }); ok {
+		retire := context.AfterFunc(scoped.SessionContext(), func() { c.Close(); upstream.Close() })
+		defer retire()
+	}
 	if target == "" && reply(c, 0) != nil {
 		return
 	}

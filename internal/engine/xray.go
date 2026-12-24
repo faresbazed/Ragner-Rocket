@@ -153,18 +153,12 @@ func parseLink(link string) (peer, error) {
 			}
 			p.settings["plugin"], p.settings["pluginOpts"] = name, opts
 		}
-	case "socks":
-		servers := []dict{{"address": p.host, "port": p.port}}
+	case "socks", "http":
+		// Xray takes a single flat outbound. config supplies the address and
+		// port of this session's forwarder, including for chained profiles.
 		if hasPass {
-			servers[0]["users"] = []dict{{"user": user, "pass": pass}}
+			p.settings = dict{"user": user, "pass": pass}
 		}
-		p.settings = dict{"servers": servers}
-	case "http":
-		servers := []dict{{"address": p.host, "port": p.port}}
-		if hasPass {
-			servers[0]["users"] = []dict{{"user": user, "pass": pass}}
-		}
-		p.settings = dict{"servers": servers}
 	default:
 		return peer{}, badLink
 	}

@@ -27,6 +27,16 @@ JNIEXPORT jbyteArray JNICALL METHOD(start)(JNIEnv *env, jclass type, jbyteArray 
 JNIEXPORT jbyteArray JNICALL METHOD(attach)(JNIEnv *env, jclass type, jint fd) {
     return reply(env, RRAttach(fd));
 }
+JNIEXPORT jboolean JNICALL METHOD(ping)(JNIEnv *env, jclass type, jint id) { return RRPing(id); }
+JNIEXPORT jboolean JNICALL METHOD(autoPing)(JNIEnv *env, jclass type, jboolean enabled) { return RRAutoPing(enabled); }
+JNIEXPORT jlong JNICALL METHOD(pingProfile)(JNIEnv *env, jclass type, jbyteArray cfg) {
+    jsize n = (*env)->GetArrayLength(env, cfg);
+    jbyte *data = (*env)->GetByteArrayElements(env, cfg, NULL);
+    if (!data) return -1;
+    jlong ms = RRPingProfile(data, n);
+    (*env)->ReleaseByteArrayElements(env, cfg, data, JNI_ABORT);
+    return ms;
+}
 JNIEXPORT jbyteArray JNICALL METHOD(stats)(JNIEnv *env, jclass type) { return reply(env, RRStats()); }
 JNIEXPORT void JNICALL METHOD(cancel)(JNIEnv *env, jclass type) { RRCancel(); }
 JNIEXPORT void JNICALL METHOD(end)(JNIEnv *env, jclass type) { RREnd(); }

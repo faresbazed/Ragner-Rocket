@@ -67,11 +67,11 @@ func settings(executable, dir string, socksPort int, mode, resolver string, upst
 	// inner proxy and Xray names. Only the resolver is a local dependency.
 	if strings.HasPrefix(mode, "slowdns") {
 		programs = append(programs, filepath.Join(dir, "dnstt-client.exe"))
-		upstream = []string{resolver}
+		upstream = strings.Split(resolver, ",")
 	}
 	if strings.HasPrefix(mode, "slipstream") {
 		programs = append(programs, filepath.Join(dir, "slipstream-client.exe"))
-		upstream = []string{resolver}
+		upstream = strings.Split(resolver, ",")
 	}
 	// Windows image names can differ in case from the launch path. Anchor and
 	// quote every component so an unrelated copy of an engine stays in the VPN.

@@ -23,6 +23,9 @@ import android.view.View;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
@@ -32,11 +35,15 @@ public final class MainActivity extends Activity {
     private RocketService.Connection pending;
     private ValueCallback<Uri[]> file;
     private String version;
+    // The JavascriptInterface is synchronous. Never wait on a network check there.
+    private final ThreadPoolExecutor probes = new ThreadPoolExecutor(4, 4, 30, TimeUnit.SECONDS,
+        new ArrayBlockingQueue<>(4));
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         try { version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
         catch (PackageManager.NameNotFoundException e) { throw new IllegalStateException(e); }
+        probes.allowCoreThreadTimeOut(true);
         web = new WebView(this);
         web.setBackgroundColor(0xff081120);
         web.setSaveEnabled(false);
@@ -143,9 +150,21 @@ public final class MainActivity extends Activity {
     @Override protected void onDestroy() {
         if (pending != null) RocketService.denied(pending, "VPN permission was cancelled.");
         if (file != null) file.onReceiveValue(null);
+        probes.shutdownNow();
         web.removeJavascriptInterface("RocketAndroid");
         web.destroy();
         super.onDestroy();
+    }
+
+    private void pingProfile(int request, byte[] config) {
+        long ms;
+        try { ms = Native.pingProfile(config); }
+        catch (RuntimeException | LinkageError e) { ms = -1; }
+        // Only numbers cross back to JavaScript, never profile fields or error strings.
+        String reply = "window.profilePingReply(" + request + "," + ms + ")";
+        runOnUiThread(() -> {
+            if (!isDestroyed() && !isFinishing()) web.evaluateJavascript(reply, null);
+        });
     }
 
     private final class Dashboard {
@@ -157,6 +176,17 @@ public final class MainActivity extends Activity {
                 switch (op) {
                     case "status": result = RocketService.status(version); break;
                     case "current": result = RocketService.current(); break;
+                    case "ping":
+                        if (!Native.ping(p.getInt("sessions"))) return error("Session unavailable.");
+                        break;
+                    case "autoPing":
+                        if (!Native.autoPing(p.getBoolean("autoPing"))) return error("Session unavailable.");
+                        break;
+                    case "pingProfile":
+                        int request = p.getInt("request");
+                        probes.execute(() -> pingProfile(request, raw.getBytes(StandardCharsets.UTF_8)));
+                        break;
+                    case "cancelPings": probes.getQueue().clear(); break;
                     case "save": case "profiles": case "delete":
                         result = Profiles.update(MainActivity.this, op, p); break;
                     case "connect":

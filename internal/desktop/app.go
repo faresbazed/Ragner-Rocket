@@ -30,7 +30,7 @@ import (
 //go:embed ui/*
 var assets embed.FS
 
-const Version = "0.2.1"
+const Version = "0.3.1"
 
 type profile struct {
 	engine.Profile
@@ -98,7 +98,7 @@ func (c *controller) serve(ctx context.Context, cancel context.CancelFunc, p pro
 				break loop
 			case <-t.C:
 				if !run.Stats().Running || (vpn != nil && !vpn.Running()) {
-					err = errors.New("A tunnel process stopped. Check the server and connection settings.")
+					err = errors.New("The local proxy or VPN adapter stopped. Reconnect to start it again.")
 					break loop
 				}
 			}
@@ -146,6 +146,18 @@ func (c *controller) stop() chan struct{} {
 		c.cancel()
 	}
 	return c.done
+}
+func (c *controller) sessionAction(op string, p profile) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.state != "online" || c.run == nil {
+		return errors.New("Connect a profile first.")
+	}
+	if op == "autoPing" {
+		c.run.SetAutoPing(p.AutoPing)
+		return nil
+	}
+	return c.run.Ping(p.Sessions)
 }
 func (c *controller) status() any {
 	c.mu.Lock()
@@ -299,6 +311,14 @@ func Run(parent context.Context) error {
 			switch op {
 			case "status":
 				val = c.status()
+			case "ping", "autoPing":
+				problem = c.sessionAction(op, p)
+			case "pingProfile":
+				ms, err := engine.PingProfile(r.Context(), p.Profile)
+				if err != nil {
+					ms = -1
+				}
+				val = ms
 			case "connect":
 				problem = c.connect(ctx, p)
 			case "disconnect":

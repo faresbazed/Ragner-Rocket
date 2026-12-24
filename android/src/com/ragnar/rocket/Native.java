@@ -6,6 +6,9 @@ final class Native {
     static native byte[] start(byte[] config);
     static native byte[] attach(int fd);
     static native byte[] stats();
+    static native boolean ping(int session);
+    static native boolean autoPing(boolean enabled);
+    static native long pingProfile(byte[] config);
     static native void cancel();
     static native void end();
 }

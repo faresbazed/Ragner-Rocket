@@ -33,7 +33,9 @@ function icon(name) {
   svg.append(use);
   return svg;
 }
-document.querySelectorAll('[data-icon]').forEach((el) => el.replaceWith(icon(el.dataset.icon)));
+for (const root of [document, $('laneTemplate').content]) {
+  root.querySelectorAll('[data-icon]').forEach((el) => el.replaceWith(icon(el.dataset.icon)));
+}
 function notice(text, success = false) {
   clearTimeout(noticeTimer);
   $('message').textContent = text;
@@ -43,7 +45,7 @@ function notice(text, success = false) {
   if (success) noticeTimer = setTimeout(() => ($('notice').hidden = true), 3000);
 }
 $('dismiss').onclick = () => notice('');
-async function api(op, data = {}) {
+async function api(op, data = {}, signal) {
   if (android) {
     const reply = JSON.parse(android.call(op, JSON.stringify(data)));
     if (reply.failed) throw Error(reply.failed);
@@ -54,7 +56,7 @@ async function api(op, data = {}) {
     method: 'POST',
     headers: { 'X-Rocket': token, 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
-    signal: AbortSignal.timeout(8000),
+    signal: signal || AbortSignal.timeout(8000),
   });
   if (res.status === 403) throw Error('Session expired. Reopen Ragnar-Rocket.');
   const reply = await res.json();
@@ -62,6 +64,7 @@ async function api(op, data = {}) {
   return reply;
 }
 function showDialog(id, title) {
+  cancelProfilePings();
   for (const part of ['library', 'saveForm', 'guide', 'confirm']) $(part).hidden = part !== id;
   $('title').textContent = title;
   $('dialogError').hidden = true;
@@ -72,6 +75,7 @@ function dialogError(error) {
   $('dialogError').textContent = error.message;
   $('dialogError').hidden = false;
 }
+$('modal').onclose = cancelProfilePings;
 $('close').onclick = () => $('modal').close();
 $('modal').onclick = (e) => {
   const box = $('modal').getBoundingClientRect();
@@ -151,7 +155,7 @@ function configure() {
   display('tlsRow', ssh && !slow);
   display('hostRow', !slow);
   display('slowNote', slow);
-  display('sniRow', xr || mode === 'tls' || mode === 'ws');
+  display('sniRow', xr || (ssh && !slow));
   display('endpointsRow', local);
   display('sessionRow', !local);
   display('payloadRow', xr || (ssh && !slow));
@@ -162,7 +166,7 @@ function configure() {
     ? 'X-Header: value'
     : `GET /ragnar-sshws${mode === 'ws' ? 'f' : ''} HTTP/1.1\nHost: [host]`;
   $('payloadHint').textContent = xr
-    ? 'WebSocket links only. Enter headers or one GET request for the configured host.'
+    ? 'WebSocket or XHTTP links. Enter headers or one GET request for the configured host.'
     : 'One HTTP Upgrade request or headers. Supports [host], [port] and [crlf]. Leave blank for the default handshake.';
   if (local) radio('routing').value = 'proxy';
   document.querySelector('input[value="vpn"]').disabled = local;
@@ -265,9 +269,13 @@ $('certFile').onchange = async () => {
 
 function collect(check) {
   const p = { mode: $('transport').value, vpn: radio('routing').value === 'vpn', name: selected };
-  for (const el of form.querySelectorAll('input[id], textarea')) {
+  for (const el of form.querySelectorAll('input[id], textarea, #tls')) {
     if (el.closest('[hidden]') || el.type === 'file' || el.type === 'range') continue;
-    const raw = el.id === 'password' ? el.value : el.value.trim();
+    if (el.type === 'checkbox') {
+      p[el.id] = el.checked;
+      continue;
+    }
+    const raw = ['password', 'keyPassphrase'].includes(el.id) ? el.value : el.value.trim();
     if ((check || el.type === 'number') && (!el.checkValidity() || (el.required && !raw))) {
       if (el.closest('details')) $('advanced').open = true;
       el.focus();
@@ -298,7 +306,11 @@ function load(p = {}) {
   if (p.mode) {
     radio('protocol').value = Object.keys(transports).find((k) => Object.prototype.hasOwnProperty.call(transports[k], p.mode));
     radio('routing').value = p.vpn ? 'vpn' : 'proxy';
-    for (const el of form.querySelectorAll('input[id], textarea')) {
+    for (const el of form.querySelectorAll('input[id], textarea, #tls')) {
+      if (el.type === 'checkbox') {
+        el.checked = !!p[el.id];
+        continue;
+      }
       if (el.type === 'file' || !p[el.id]) continue;
       el.value = el.id === 'endpoints' ? p.endpoints.join('\n') : p[el.id];
     }
@@ -316,7 +328,78 @@ function profiles(list) {
   $('count').textContent = saved.length;
   $('count').hidden = !saved.length;
 }
+function latency(el, ms) {
+  el.textContent = ms == null ? '—' : ms < 0 ? 'Timeout' : `${ms} ms`;
+  el.dataset.tone = ms == null ? '' : ms < 0 || ms >= 400 ? 'red' : ms < 180 ? 'green' : 'amber';
+}
+
+// Android invokes the callback by numeric ID. Timed-out or cancelled jobs must
+// never update a new profile list, even after closing and immediately reopening it.
+let profileRequest = 0, profileBatch;
+const pendingPings = new Map();
+if (android) window.profilePingReply = (id, ms) => pendingPings.get(id)?.(ms);
+function cancelProfilePings() {
+  if (!profileBatch) return;
+  profileBatch.abort();
+  profileBatch = null;
+  if (android) api('cancelPings').catch(() => {});
+}
+async function pingProfile(p, batch) {
+  const job = new AbortController();
+  const cancel = () => job.abort();
+  const timeout = setTimeout(cancel, 7000);
+  batch.addEventListener('abort', cancel);
+  try {
+    if (!android) return await api('pingProfile', p, job.signal);
+    const request = ++profileRequest;
+    try {
+      return await new Promise((resolve, reject) => {
+        pendingPings.set(request, resolve);
+        job.signal.onabort = () => resolve(-1);
+        api('pingProfile', { ...p, request }).catch(reject);
+      });
+    } finally {
+      pendingPings.delete(request);
+    }
+  } catch {
+    return -1;
+  } finally {
+    batch.removeEventListener('abort', cancel);
+    clearTimeout(timeout);
+  }
+}
+async function pingProfiles(rows) {
+  if (profileBatch) return;
+  profileBatch = new AbortController();
+  const { signal } = profileBatch;
+  const button = $('pingProfiles');
+  button.disabled = true;
+  button.textContent = 'Checking…';
+  for (const [, result] of rows) {
+    latency(result, null);
+    result.textContent = 'Queued';
+  }
+  let next = 0;
+  async function worker() {
+    while (!signal.aborted && next < rows.length) {
+      const [profile, result] = rows[next++];
+      result.textContent = 'Pinging…';
+      const ms = await pingProfile(profile, signal);
+      if (!signal.aborted) latency(result, ms);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(rows.length, 4) }, worker));
+  if (signal.aborted) return;
+  profileBatch = null;
+  button.disabled = false;
+  button.textContent = 'Ping all profiles';
+}
 function library() {
+  const rows = [];
+  $('profileChecks').hidden = !saved.length;
+  $('pingProfiles').disabled = false;
+  $('pingProfiles').textContent = 'Ping all profiles';
+  $('pingProfiles').onclick = () => pingProfiles(rows);
   const list = $('list');
   list.textContent = '';
   if (!saved.length) {
@@ -351,7 +434,12 @@ function library() {
           library();
         },
       );
-    row.append(icon('bookmark'), open, del);
+    const result = document.createElement('span');
+    result.className = 'latency';
+    result.setAttribute('aria-label', 'First hop ping for ' + p.name);
+    latency(result, null);
+    rows.push([p, result]);
+    row.append(icon('bookmark'), open, result, del);
     list.append(row);
   }
   showDialog('library', 'Profiles');
@@ -392,14 +480,86 @@ $('saveForm').onsubmit = async (e) => {
   }
 };
 
-function rate(id, bytes) {
+function formatRate(bytes) {
   let index = 0;
   while (bytes >= 1024 && index < 3) {
     index++;
     bytes /= 1024;
   }
-  $(id).textContent = bytes.toFixed(index && bytes < 100 ? 1 : 0);
-  $(id + 'Unit').textContent = ['B/s', 'KB/s', 'MB/s', 'GB/s'][index];
+  return [bytes.toFixed(index && bytes < 100 ? 1 : 0), ['B/s', 'KB/s', 'MB/s', 'GB/s'][index]];
+}
+function rate(id, bytes) {
+  [$(id).textContent, $(id + 'Unit').textContent] = formatRate(bytes);
+}
+let settingAuto = false;
+$('autoPing').onchange = async () => {
+  if (state !== 'online') return;
+  settingAuto = $('autoPing').disabled = true;
+  try {
+    await api('autoPing', { autoPing: $('autoPing').checked });
+  } catch (e) {
+    $('autoPing').checked = !!info.stats.autoPing;
+    notice(e.message);
+  } finally {
+    settingAuto = false;
+    if (!busy) refresh();
+  }
+};
+async function pingSessions(id) {
+  try {
+    await api('ping', { sessions: id });
+    notice(id ? `Checking session ${id}…` : 'Checking online sessions…', true);
+  } catch (e) {
+    notice(e.message);
+  }
+}
+$('pingSessions').onclick = () => pingSessions(0);
+const laneRows = new Map();
+function laneRow(id) {
+  const row = $('laneTemplate').content.firstElementChild.cloneNode(true);
+  row.querySelector('strong').textContent = '#' + id;
+  const ping = row.querySelector('button');
+  ping.onclick = () => pingSessions(id);
+  ping.title = 'Ping session ' + id;
+  $('lanes').append(row);
+  laneRows.set(id, row);
+  return row;
+}
+function renderLanes(s, online, speed) {
+  const stats = s.stats;
+  const lanes = new Map();
+  $('options').hidden = $('save').hidden = online;
+  $('heading').textContent = selected || (online ? 'Sessions' : 'Connection setup');
+  $('pingSessions').hidden = $('lanes').hidden = $('sessionStatus').hidden = !online;
+  $('pingSessions').disabled = !stats.online;
+  $('autoPing').disabled = settingAuto || (!online && state !== 'idle');
+  if (online) {
+    if (!settingAuto) $('autoPing').checked = stats.autoPing;
+    const status = `${routeName(s.mode)} · ${stats.online}/${s.sessions} online · ${stats.reconnecting} reconnecting`;
+    if ($('sessionStatus').textContent !== status) $('sessionStatus').textContent = status;
+    for (const lane of stats.lanes || []) {
+      const row = laneRows.get(lane.id) || laneRow(lane.id);
+      const before = last?.lanes.get(lane.id);
+      lanes.set(lane.id, lane);
+      row.dataset.state = lane.state;
+      row.querySelector('.laneState').textContent = lane.state[0].toUpperCase() + lane.state.slice(1);
+      row.querySelector('.laneResolver').textContent = lane.resolver || '';
+      row.querySelector('.laneDown').textContent = formatRate(speed('down', lane, before)).join(' ');
+      row.querySelector('.laneUp').textContent = formatRate(speed('up', lane, before)).join(' ');
+      const result = row.querySelector('.latency');
+      latency(result, lane.pingMs);
+      const ping = row.querySelector('button');
+      ping.disabled = lane.state !== 'online';
+      ping.setAttribute('aria-label', `Ping session ${lane.id}, ${result.textContent}`);
+    }
+  }
+  for (const [id, row] of laneRows) {
+    if (!lanes.has(id)) {
+      row.remove();
+      laneRows.delete(id);
+    }
+  }
+  return lanes;
 }
 function render(s) {
   info = s;
@@ -410,7 +570,7 @@ function render(s) {
   $('state').textContent = {
     idle: 'Disconnected',
     starting: 'Connecting…',
-    online: s.vpn ? 'VPN running' : 'Proxy ready',
+    online: s.stats.online ? (s.vpn ? 'VPN running' : 'Proxy ready') : (s.stats.reconnecting ? 'Reconnecting…' : 'Connecting…'),
     stopping: 'Disconnecting…',
   }[state];
   $('action').textContent = {
@@ -432,22 +592,14 @@ function render(s) {
     .join(':');
   $('route').textContent = routeName(s.mode || $('transport').value);
   const now = performance.now();
-  for (const key of ['down', 'up']) {
-    const speed =
-      online && last ? (1000 * (s.stats[key] - last[key])) / Math.max(1, now - last.time) : 0;
-    rate(key, Math.max(0, speed));
-  }
-  last = online ? { time: now, ...s.stats } : null;
-  const activity = s.stats.down
+  const speed = (key, current, previous) => online && previous
+    ? Math.max(0, (1000 * (current[key] - previous[key])) / Math.max(1, now - last.time)) : 0;
+  for (const key of ['down', 'up']) rate(key, speed(key, s.stats, last));
+  const lanes = renderLanes(s, online, speed);
+  last = online ? { time: now, ...s.stats, lanes } : null;
+  $('activity').textContent = online
     ? `${s.stats.active} active stream${s.stats.active === 1 ? '' : 's'}`
-    : 'Waiting for incoming data';
-  $('sessionStatus').textContent = online
-    ? `${s.sessions} session${s.sessions === 1 ? '' : 's'} · ${activity}`
-    : android
-      ? 'Android'
-      : s.admin
-      ? 'Administrator'
-      : 'Standard user';
+    : android ? 'Android' : s.admin ? 'Administrator' : 'Standard user';
   if (s.error && knownError !== s.error) notice(s.error);
   knownError = s.error;
   updateRouting();
@@ -467,7 +619,9 @@ async function refresh() {
     last = null;
     rate('up', 0);
     rate('down', 0);
-    $('sessionStatus').textContent = 'Connection status unknown';
+    $('activity').textContent = 'Connection status unknown';
+    $('sessionStatus').hidden = $('lanes').hidden = $('pingSessions').hidden = true;
+    $('autoPing').disabled = true;
     $('state').textContent = 'App unavailable';
     $('power').disabled = $('options').disabled = $('save').disabled = $('profiles').disabled = true;
     $('action').textContent = 'Offline';
@@ -491,7 +645,7 @@ form.onsubmit = async (e) => {
   ++generation;
   clearTimeout(timer);
   notice('');
-  $('power').disabled = $('options').disabled = $('profiles').disabled = $('save').disabled = true;
+  $('autoPing').disabled = $('power').disabled = $('options').disabled = $('profiles').disabled = $('save').disabled = true;
   try {
     await api(connecting ? 'connect' : 'disconnect', p);
     knownError = '';
