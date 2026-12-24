@@ -267,3 +267,29 @@ func TestInsecureLinkIsImported(t *testing.T) {
 		t.Fatalf("imported credential is wrong: %v", fields["uuid"])
 	}
 }
+
+// Mux turns the sessions into streams inside one connection, which is what
+// stops the cost of extra sessions from eating the speed they were meant to add.
+func TestMuxCollapsesSessions(t *testing.T) {
+	link := "vless://" + id + "@fares.cc.cd:443?security=tls&type=ws&path=/ragnar-vless&host=fares.cc.cd&sni=fares.cc.cd"
+	q, err := prepare(Profile{Mode: "xray", Port: 1080, Sessions: 8, Link: link, Mux: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q.Sessions != 1 || q.peer.mux != 8 {
+		t.Fatalf("mux did not collapse the sessions: sessions=%d mux=%d", q.Sessions, q.peer.mux)
+	}
+	cfg := q.peer.config(34001, "127.0.0.1:34002", true)
+	if !bytes.Contains(cfg, []byte(`"mux":{"concurrency":8,"enabled":true}`)) {
+		t.Fatalf("mux is missing from the outbound: %s", cfg)
+	}
+	validateXray(t, "mux", cfg)
+
+	plain, err := prepare(Profile{Mode: "xray", Port: 1080, Sessions: 8, Link: link})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain.Sessions != 8 || plain.peer.mux != 0 {
+		t.Fatalf("independent sessions were changed: sessions=%d mux=%d", plain.Sessions, plain.peer.mux)
+	}
+}

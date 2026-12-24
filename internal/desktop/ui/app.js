@@ -272,6 +272,7 @@ function describe(p) {
     if (mode === 'slipstream-xray') parts.push('Slipstream');
     parts.push(protocolLabels[protocol] || 'Xray');
     if (network && network !== 'tcp') parts.push(networkLabels[network] || network.toUpperCase());
+    if (p.mux) parts.push('MUX');
     if (security === 'tls') parts.push('TLS');
     if (security === 'reality') parts.push('REALITY');
     const nativeUDP = ['vless', 'vmess', 'trojan', 'anytls'].includes(protocol);
@@ -330,6 +331,7 @@ function configure() {
   display('sniRow', xr || (ssh && !slow));
   display('endpointsRow', local);
   display('sessionRow', !local);
+  display('muxRow', xr);
   display('payloadRow', xr || (ssh && !slow));
   display('proxyRow', !local);
   $('domainLabel').textContent = slow ? 'SlowDNS domain' : 'Slipstream domain';

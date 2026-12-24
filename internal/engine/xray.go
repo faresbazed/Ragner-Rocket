@@ -38,6 +38,7 @@ type peer struct {
 	insecure   bool
 	pinned     string
 	verifyName string
+	mux        int
 }
 
 const maxLink = 65536
@@ -454,6 +455,9 @@ func (p peer) config(port int, target string, allowUDP bool) []byte {
 		settings[k] = v
 	}
 	out := dict{"protocol": p.protocol, "settings": settings, "streamSettings": p.stream()}
+	if p.mux > 1 {
+		out["mux"] = dict{"enabled": true, "concurrency": p.mux}
+	}
 	c := dict{"log": dict{"loglevel": "warning"}, "inbounds": []dict{{"listen": "127.0.0.1", "port": port, "protocol": "socks", "settings": dict{"auth": "noauth", "udp": allowUDP, "ip": "127.0.0.1"}}}, "outbounds": []dict{out}}
 	b, _ := json.Marshal(c)
 	return b

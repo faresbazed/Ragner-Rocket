@@ -47,24 +47,27 @@ type Profile struct {
 	// every field here overrides the same value parsed from one. They are
 	// passed through exactly as entered: a server name that does not match
 	// the certificate is a deliberate choice, not a mistake to correct.
-	Proto         string `json:"proto"`
-	ServerHost    string `json:"serverHost"`
-	ServerPort    int    `json:"serverPort"`
-	UUID          string `json:"uuid"`
-	Encryption    string `json:"encryption"`
-	Network       string `json:"network"`
-	Path          string `json:"path"`
-	HostHeader    string `json:"hostHeader"`
-	Security      string `json:"security"`
-	ALPN          string `json:"alpn"`
-	FP            string `json:"fp"`
-	Flow          string `json:"flow"`
-	ServiceName   string `json:"serviceName"`
-	PBK           string `json:"pbk"`
-	SID           string `json:"sid"`
-	SPX           string `json:"spx"`
-	VerifyName    string `json:"verifyName"`
-	AllowInsecure bool   `json:"allowInsecure"`
+	Proto       string `json:"proto"`
+	ServerHost  string `json:"serverHost"`
+	ServerPort  int    `json:"serverPort"`
+	UUID        string `json:"uuid"`
+	Encryption  string `json:"encryption"`
+	Network     string `json:"network"`
+	Path        string `json:"path"`
+	HostHeader  string `json:"hostHeader"`
+	Security    string `json:"security"`
+	ALPN        string `json:"alpn"`
+	FP          string `json:"fp"`
+	Flow        string `json:"flow"`
+	ServiceName string `json:"serviceName"`
+	PBK         string `json:"pbk"`
+	SID         string `json:"sid"`
+	SPX         string `json:"spx"`
+	VerifyName  string `json:"verifyName"`
+	// Mux carries every session as a stream inside one connection instead of
+	// opening one connection per session.
+	Mux           bool `json:"mux"`
+	AllowInsecure bool `json:"allowInsecure"`
 }
 
 // UpstreamHosts returns only the first hop resolved on this machine. The VPN
@@ -271,6 +274,13 @@ func prepare(p Profile) (plan, error) {
 		peer, e := p.peerFor()
 		if e != nil {
 			return q, e
+		}
+		// One connection with multiplexed streams costs far less than one
+		// process and one handshake per session, and parallel downloads still
+		// get their concurrency.
+		if p.Mux && q.Sessions > 1 {
+			peer.mux = q.Sessions
+			q.Sessions = 1
 		}
 		if peer.protocol == "anytls" {
 			return q, errors.New("AnyTLS is served by sing-box, which this build does not include; use one of the VLESS, VMess, Trojan or Shadowsocks links instead")
