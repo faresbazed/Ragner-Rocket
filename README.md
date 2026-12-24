@@ -1,6 +1,6 @@
 # Ragnar-Rocket
 
-Portable Windows x64 tunnel client. **v0.2.0 is a Windows preview.** Tunnel tests ran on Linux loopback. Windows adapter routing and profile encryption still need verification on a Windows PC. [Download the Windows executable from Releases](https://github.com/faresbazed/Ragner-Rocket/releases/tag/v0.2.0). Sign in to GitHub with an account that can access this private repository. The executable includes the dashboard, Xray-core, SSH support, DNSTT, Slipstream and sing-box.
+Portable Windows x64 tunnel client. **v0.2.1 is a Windows preview.** Tunnel tests ran on Linux loopback. Windows adapter routing and profile encryption still need verification on a Windows PC. [Download the Windows executable from Releases](https://github.com/faresbazed/Ragner-Rocket/releases/tag/v0.2.1). Sign in to GitHub with an account that can access this private repository. The executable includes the dashboard, Xray-core, SSH support, DNSTT, Slipstream and sing-box.
 
 ![Ragnar-Rocket connection dashboard](docs/dashboard.png)
 
