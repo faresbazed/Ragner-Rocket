@@ -202,17 +202,6 @@ func handshake(ctx context.Context, q plan, c net.Conn) (net.Conn, error) {
 	if q.dns {
 		return c, nil
 	}
-	if q.Mode == "tls" || q.Mode == "ws" && q.SSHPort != 80 {
-		name := q.SNI
-		if name == "" {
-			name = q.Host
-		}
-		t, e := secure(ctx, c, name)
-		if e != nil {
-			return nil, e
-		}
-		c = t
-	}
 	if q.Payload == "" && q.Mode != "ws" {
 		return c, nil
 	}
@@ -239,13 +228,51 @@ func handshake(ctx context.Context, q plan, c net.Conn) (net.Conn, error) {
 	ws.SetReadLimit(2 << 20)
 	return &wsStream{Conn: c, ws: ws}, nil
 }
-func (r *Run) openSSH(ctx context.Context, q plan, endpoint string, dial aggregate.Dial) (aggregate.Dial, error) {
-	raw, err := dial(ctx, endpoint)
+func parseSSHKey(text, passphrase string) (ssh.Signer, error) {
+	if passphrase != "" {
+		if signer, err := ssh.ParsePrivateKeyWithPassphrase([]byte(text), []byte(passphrase)); err == nil {
+			return signer, nil
+		}
+	}
+	return ssh.ParsePrivateKey([]byte(text))
+}
+
+func sshTLSMode(q plan) string {
+	switch q.TLS {
+	case "on":
+		return "on"
+	case "off":
+		return "off"
+	case "auto", "":
+		if q.Mode == "tls" || q.Mode == "ws" {
+			return "on"
+		}
+		return "off"
+	default:
+		return "off"
+	}
+}
+
+func (r *Run) openSSH(ctx context.Context, q plan, dialTarget, sshTarget string, dial aggregate.Dial) (aggregate.Dial, error) {
+	raw, err := dial(ctx, dialTarget)
 	if err != nil {
 		return nil, errors.New("cannot reach the SSH server or proxy")
 	}
 	stop := context.AfterFunc(ctx, func() { raw.Close() })
 	defer stop()
+	tlsMode := sshTLSMode(q)
+	if tlsMode == "on" {
+		name := q.SNI
+		if name == "" {
+			name = q.Host
+		}
+		secured, tlsErr := secure(ctx, raw, name)
+		if tlsErr == nil {
+			raw = secured
+		} else {
+			return nil, tlsErr
+		}
+	}
 	c, err := handshake(ctx, q, raw)
 	if err != nil {
 		raw.Close()
@@ -253,10 +280,29 @@ func (r *Run) openSSH(ctx context.Context, q plan, endpoint string, dial aggrega
 	}
 	var mismatch error
 	fp := q.Fingerprint
+	auth := make([]ssh.AuthMethod, 0, 3)
+	if q.PrivateKey != "" {
+		signer, e := parseSSHKey(q.PrivateKey, q.KeyPassphrase)
+		if e != nil {
+			raw.Close()
+			return nil, errors.New("invalid SSH private key or passphrase")
+		}
+		auth = append(auth, ssh.PublicKeys(signer))
+	}
+	if q.Password != "" {
+		auth = append(auth, ssh.Password(q.Password))
+		auth = append(auth, ssh.KeyboardInteractive(func(user, instruction string, questions []string, echos []bool) ([]string, error) {
+			answers := make([]string, len(questions))
+			for i := range answers {
+				answers[i] = q.Password
+			}
+			return answers, nil
+		}))
+	}
 	cfg := ssh.ClientConfig{
 		User:              q.Username,
-		Auth:              []ssh.AuthMethod{ssh.Password(q.Password)},
-		HostKeyAlgorithms: []string{ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521, ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256},
+		Auth:              auth,
+		HostKeyAlgorithms: []string{ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521, ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256, ssh.KeyAlgoRSA},
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
 			if ssh.FingerprintSHA256(key) != fp {
 				mismatch = fmt.Errorf("SSH server key mismatch; verify the %s host fingerprint with your server administrator", key.Type())
@@ -264,7 +310,7 @@ func (r *Run) openSSH(ctx context.Context, q plan, endpoint string, dial aggrega
 			}
 			return nil
 		}}
-	conn, chans, reqs, err := ssh.NewClientConn(c, endpoint, &cfg)
+	conn, chans, reqs, err := ssh.NewClientConn(c, sshTarget, &cfg)
 	if err != nil {
 		raw.Close()
 		if mismatch != nil {

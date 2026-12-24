@@ -7,7 +7,7 @@ history.replaceState(null, '', location.pathname);
 const form = $('setup');
 const transports = {
   xray: { xray: 'Direct', 'slowdns-xray': 'SlowDNS + Xray', 'slipstream-xray': 'Slipstream + Xray' },
-  ssh: { ssh: 'Direct', tls: 'SSL / TLS', ws: 'WebSocket', slowdns: 'SlowDNS' },
+  ssh: { ssh: 'Direct', tls: 'SSL / TLS', ws: 'WebSocket', slowdns: 'SlowDNS', 'slipstream-ssh': 'Slipstream + SSH' },
   local: { slipstream: 'Slipstream', local: 'Local endpoints' },
 };
 const protocolNames = { xray: 'Xray', ssh: 'SSH', local: 'SOCKS5' };
@@ -141,13 +141,14 @@ function configure() {
     slip = mode.startsWith('slipstream');
   const xr = mode.includes('xray'),
     local = mode === 'local',
-    ssh = slow || (!xr && !local && !slip);
+    ssh = slow || mode === 'slipstream-ssh' || (!xr && !local && !slip);
   remembered[radio('protocol').value] = mode;
   display('linkRow', xr);
   display('dnsRows', slow || slip);
   display('keyRow', slow);
   display('certRow', slip);
   display('sshRows', ssh);
+  display('tlsRow', ssh && !slow);
   display('hostRow', !slow);
   display('slowNote', slow);
   display('sniRow', xr || mode === 'tls' || mode === 'ws');
@@ -190,7 +191,7 @@ function updateRouting() {
 radio('protocol').forEach(
   (el) =>
     (el.onchange = () => {
-      for (const id of ['sni', 'payload', 'proxy']) $(id).value = '';
+      for (const id of ['sni', 'payload', 'proxy', 'privateKey', 'keyPassphrase']) $(id).value = '';
       modes();
     }),
 );
@@ -200,9 +201,6 @@ $('transport').onchange = () => {
     $('sni').value = '';
     $('payload').value = '';
   }
-  const port = $('sshPort');
-  if (['22', '443', '80'].includes(port.value))
-    port.value = { tls: 443, ws: 443 }[$('transport').value] || 22;
   configure();
 };
 $('port').oninput = updateRouting;

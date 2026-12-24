@@ -22,24 +22,27 @@ import (
 )
 
 type Profile struct {
-	Name        string   `json:"name"`
-	Mode        string   `json:"mode"`
-	Port        int      `json:"port"`
-	Sessions    int      `json:"sessions"`
-	Link        string   `json:"link"`
-	NS          string   `json:"ns"`
-	Pubkey      string   `json:"pubkey"`
-	Resolver    string   `json:"resolver"`
-	Cert        string   `json:"cert"`
-	Host        string   `json:"host"`
-	SSHPort     int      `json:"sshPort"`
-	Username    string   `json:"username"`
-	Password    string   `json:"password"`
-	Fingerprint string   `json:"fingerprint"`
-	SNI         string   `json:"sni"`
-	Payload     string   `json:"payload"`
-	Proxy       string   `json:"proxy"`
-	Endpoints   []string `json:"endpoints"`
+	Name          string   `json:"name"`
+	Mode          string   `json:"mode"`
+	Port          int      `json:"port"`
+	Sessions      int      `json:"sessions"`
+	Link          string   `json:"link"`
+	NS            string   `json:"ns"`
+	Pubkey        string   `json:"pubkey"`
+	Resolver      string   `json:"resolver"`
+	Cert          string   `json:"cert"`
+	Host          string   `json:"host"`
+	SSHPort       int      `json:"sshPort"`
+	Username      string   `json:"username"`
+	Password      string   `json:"password"`
+	PrivateKey    string   `json:"privateKey"`
+	KeyPassphrase string   `json:"keyPassphrase"`
+	TLS           string   `json:"tls"`
+	Fingerprint   string   `json:"fingerprint"`
+	SNI           string   `json:"sni"`
+	Payload       string   `json:"payload"`
+	Proxy         string   `json:"proxy"`
+	Endpoints     []string `json:"endpoints"`
 }
 
 // UpstreamHosts returns only the first hop resolved on this machine. The VPN
@@ -145,6 +148,9 @@ func prepare(p Profile) (plan, error) {
 		}
 	case "ssh", "tls", "ws":
 		q.ssh = true
+	case "slipstream-ssh":
+		q.slip = true
+		q.ssh = true
 	case "slowdns", "slowdns-xray":
 		q.dns = true
 		q.ssh = true
@@ -180,9 +186,19 @@ func prepare(p Profile) (plan, error) {
 	if p.SNI != "" && !validHost(p.SNI) {
 		return q, errors.New("invalid TLS server name")
 	}
+	if p.TLS != "" && p.TLS != "auto" && p.TLS != "on" && p.TLS != "off" {
+		return q, errors.New("choose SSH TLS auto, on, or off")
+	}
 	if q.ssh {
-		if p.Username == "" || p.Password == "" {
-			return q, errors.New("enter your SSH username and password")
+		if p.Username == "" || p.Password == "" && p.PrivateKey == "" {
+			return q, errors.New("enter your SSH username and password or private key")
+		}
+		if p.PrivateKey != "" {
+			if _, err := parseSSHKey(p.PrivateKey, p.KeyPassphrase); err != nil {
+				return q, errors.New("enter a valid SSH private key and passphrase")
+			}
+		} else if p.KeyPassphrase != "" {
+			return q, errors.New("a key passphrase requires an SSH private key")
 		}
 		if !q.dns && (!validHost(p.Host) || !validPort(p.SSHPort)) {
 			return q, errors.New("enter your SSH host and port")
@@ -340,21 +356,33 @@ func (r *Run) startLane(ctx context.Context, q plan, i int, certPath string) (ag
 				return []string{q.resolverFlag, q.Resolver, "-pubkey", q.Pubkey, q.NS, local(port)}, nil
 			}, false)
 		} else {
+			// Slipstream exposes a local SOCKS endpoint. For SSH, use it to
+			// open exactly the configured SSH host and port through the tunnel.
 			endpoint, err = r.launch(ctx, "slipstream-client", func(port int) ([]string, []byte) {
 				return []string{"--tcp-listen-host", "127.0.0.1", "--tcp-listen-port", strconv.Itoa(port), "--domain", q.NS, "--resolver", q.Resolver, "--cert", certPath}, nil
 			}, true)
-			dial = aggregate.SOCKS(dial, endpoint, "", "")
+			if q.ssh {
+				dial = aggregate.SOCKS(dial, endpoint, "", "")
+			} else {
+				dial = aggregate.SOCKS(dial, endpoint, "", "")
+			}
 		}
 		if err != nil {
 			return nil, err
 		}
 	}
 	if q.ssh {
-		if !q.dns {
-			endpoint = net.JoinHostPort(q.Host, strconv.Itoa(q.SSHPort))
+		sshTarget := endpoint
+		dialTarget := endpoint
+		if !q.dns && !q.slip {
+			sshTarget = net.JoinHostPort(q.Host, strconv.Itoa(q.SSHPort))
+			dialTarget = sshTarget
 			dial = withProxy(dial, q.proxy)
+		} else if q.slip {
+			sshTarget = net.JoinHostPort(q.Host, strconv.Itoa(q.SSHPort))
+			dialTarget = sshTarget
 		}
-		dial, err = r.openSSH(ctx, q, endpoint, dial)
+		dial, err = r.openSSH(ctx, q, dialTarget, sshTarget, dial)
 		if err != nil {
 			return nil, err
 		}

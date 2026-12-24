@@ -37,7 +37,7 @@ func RRBegin() {
 
 func failure(err error, p engine.Profile) *C.char {
 	msg := err.Error()
-	for _, v := range []string{p.Link, p.Password, p.Proxy, p.Cert, p.Payload} {
+	for _, v := range []string{p.Link, p.Password, p.PrivateKey, p.KeyPassphrase, p.Proxy, p.Cert, p.Payload} {
 		if v != "" {
 			msg = strings.ReplaceAll(msg, v, "[hidden]")
 		}

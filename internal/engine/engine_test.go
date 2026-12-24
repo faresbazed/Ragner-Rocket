@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/pem"
 	"io"
 	"net"
 	"net/http"
@@ -186,6 +187,38 @@ func TestHTTPProxyBufferedData(t *testing.T) {
 	}
 }
 
+func TestSSHTLSMode(t *testing.T) {
+	for _, tc := range []struct{ mode, tls, want string }{
+		{"ssh", "", "off"}, {"ssh", "auto", "off"}, {"ssh", "on", "on"}, {"ssh", "off", "off"},
+		{"tls", "", "on"}, {"tls", "auto", "on"}, {"tls", "off", "off"},
+		{"ws", "", "on"}, {"ws", "auto", "on"}, {"ws", "off", "off"},
+		{"slipstream-ssh", "", "off"}, {"slipstream-ssh", "on", "on"},
+	} {
+		q := plan{Profile: Profile{Mode: tc.mode, TLS: tc.tls}}
+		if got := sshTLSMode(q); got != tc.want {
+			t.Errorf("%s/%s = %s, want %s", tc.mode, tc.tls, got, tc.want)
+		}
+	}
+}
+
+func TestSSHPrivateKeyParsing(t *testing.T) {
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKeyWithPassphrase(private, "test", []byte("secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(pem.EncodeToMemory(block))
+	if _, err := parseSSHKey(text, "secret"); err != nil {
+		t.Fatalf("encrypted private key rejected: %v", err)
+	}
+	if _, err := parseSSHKey(text, "wrong"); err == nil {
+		t.Fatal("accepted private key with wrong passphrase")
+	}
+}
+
 func TestProfiles(t *testing.T) {
 	p := Profile{Mode: "slowdns-xray", Sessions: 32, Port: 1080, Username: "demo", Password: "demo", Fingerprint: "SHA256:" + base64.RawStdEncoding.EncodeToString(make([]byte, 32)), NS: "ns.example.org.", Pubkey: strings.Repeat("a", 64), Resolver: "127.0.0.1", Link: "vless://" + id + "@node.example.org:443?type=ws&security=tls&path=/ragnar-vless", Payload: "GET /foo HTTP/1.1[crlf]Host: [host][crlf]X-Test: hello[crlf][crlf]", Proxy: "http://127.0.0.1:1234"}
 	q, e := prepare(p)
@@ -194,6 +227,9 @@ func TestProfiles(t *testing.T) {
 	}
 	if q.Resolver != "127.0.0.1:53" || q.NS != "ns.example.org" || q.peer.sni != "node.example.org" || q.peer.path != "/foo" || q.peer.headers.Get("X-Test") != "hello" {
 		t.Fatal("incorrect DNS normalization or upgrade")
+	}
+	if _, err := prepare(Profile{Mode: "slipstream-ssh", Sessions: 1, Port: 1080, NS: "ns.example.org", Resolver: "127.0.0.1", Cert: "invalid", Host: "ssh.example.org", SSHPort: 443, Username: "demo", Password: "demo", Fingerprint: p.Fingerprint}); err == nil {
+		t.Fatal("accepted invalid Slipstream SSH certificate")
 	}
 	for _, f := range []func(*Profile){
 		func(p *Profile) { p.Pubkey = "too short" }, func(p *Profile) { p.Sessions = 33 }, func(p *Profile) { p.Sessions = 0 }, func(p *Profile) { p.NS = "-bad" }, func(p *Profile) { p.Proxy = "http://broken" }, func(p *Profile) { p.Payload = "Host: other.example.org" }, func(p *Profile) { p.Payload = "X-A: b\n\nGET / HTTP/1.1" }, func(p *Profile) { p.Link = "vless://" + id + "@example.org:123?type=kcp" }, func(p *Profile) { p.Fingerprint = "" },
@@ -337,7 +373,7 @@ func TestRejectUntrustedTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	if _, err = handshake(ctx, plan{Profile: Profile{Mode: "tls", Host: "127.0.0.1", SNI: "wrong.invalid"}}, c); err == nil {
+	if _, err = secure(ctx, c, "wrong.invalid"); err == nil {
 		t.Fatal("accepted untrusted TLS certificate")
 	}
 }

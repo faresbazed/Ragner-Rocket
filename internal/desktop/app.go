@@ -128,7 +128,7 @@ func (c *controller) serve(ctx context.Context, cancel context.CancelFunc, p pro
 }
 func cleanError(err error, p profile) string {
 	s := err.Error()
-	for _, v := range []string{p.Link, p.Password, p.Proxy, p.Cert, p.Payload} {
+	for _, v := range []string{p.Link, p.Password, p.PrivateKey, p.KeyPassphrase, p.Proxy, p.Cert, p.Payload} {
 		if v != "" {
 			s = strings.ReplaceAll(s, v, "[hidden]")
 		}

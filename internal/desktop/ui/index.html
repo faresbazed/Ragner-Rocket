@@ -167,9 +167,9 @@
                 <label for="username">Username</label><input id="username" spellcheck="false" required />
               </div>
               <div>
-                <label for="password">Password</label>
+                <label for="password">Password (optional with a key)</label>
                 <div class="entry">
-                  <input id="password" type="password" autocomplete="new-password" required /><button
+                  <input id="password" type="password" autocomplete="new-password" /><button
                     type="button"
                     class="icon"
                     data-reveal="password"
@@ -179,6 +179,18 @@
                   </button>
                 </div>
               </div>
+            </div>
+            <div class="block">
+              <label for="privateKey">SSH private key (optional)</label>
+              <textarea id="privateKey" rows="4" placeholder="Paste an OpenSSH private key" spellcheck="false"></textarea>
+            </div>
+            <div class="block">
+              <label for="keyPassphrase">Key passphrase (optional)</label>
+              <input id="keyPassphrase" type="password" autocomplete="new-password" />
+            </div>
+            <div class="block" id="tlsRow">
+              <label for="tls">SSH TLS</label>
+              <div class="select"><select id="tls"><option value="auto">Auto</option><option value="on">On</option><option value="off">Off</option></select></div>
             </div>
             <div class="block">
               <label for="fingerprint">SSH host key fingerprint</label
