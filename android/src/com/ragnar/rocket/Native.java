@@ -1,0 +1,11 @@
+package com.ragnar.rocket;
+
+final class Native {
+    static { System.loadLibrary("rocket"); }
+    static native void begin();
+    static native byte[] start(byte[] config);
+    static native byte[] attach(int fd);
+    static native byte[] stats();
+    static native void cancel();
+    static native void end();
+}

@@ -508,7 +508,7 @@ label,
   left: 8px;
   bottom: 8px;
 }
-.choices span {
+.choices label > span {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1001,7 +1001,7 @@ dialog h3 {
   h1 {
     font-size: 19px;
   }
-  .choices span {
+  .choices label > span {
     font-size: 12px;
     gap: 5px;
   }
@@ -1108,4 +1108,12 @@ dialog h3 {
   #monitor {
     position: static;
   }
+}
+
+/* Older Android System WebView builds lack aspect-ratio and CSS min(). */
+@supports not (aspect-ratio: 1) {
+  .dial { height: clamp(220px, 30vh, 282px); }
+  #power { height: 71%; }
+  @media (max-width: 860px) { .dial { height: 175px; } }
+  @media (max-width: 510px) { .dial { height: 167px; } }
 }

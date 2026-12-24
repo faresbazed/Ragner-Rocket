@@ -1,10 +1,14 @@
 # Ragnar-Rocket
 
-Portable Windows x64 tunnel client. **v0.2.1 is a Windows preview.** Tunnel tests ran on Linux loopback. Windows adapter routing and profile encryption still need verification on a Windows PC. [Download the Windows executable from Releases](https://github.com/faresbazed/Ragner-Rocket/releases/tag/v0.2.1). Sign in to GitHub with an account that can access this private repository. The executable includes the dashboard, Xray-core, SSH support, DNSTT, Slipstream and sing-box.
+Android and Windows tunnel client. [Download the Android APK](https://github.com/faresbazed/Ragner-Rocket/releases/download/v0.3.0/ragnar-rocket-android.apk) · [Android setup and build guide](docs/android.md) · [Windows x64](https://github.com/faresbazed/Ragner-Rocket/releases/tag/v0.2.1). Sign in with a GitHub account that can access this private repository.
+
+Android runs the same SSH, Xray, SlowDNS, Slipstream and local SOCKS5 modes as Windows. Enter a server profile, select **Android VPN**, tap **Connect**, and accept Android’s VPN request. Open a site in another app to check your server. Android VPN routes TCP and DNS and blocks other UDP. The app can stay connected in the background. Use **Disconnect** in the dashboard or notification to stop it. Profiles are stored locally with Android Keystore encryption.
+
+**v0.2.1 is a Windows preview.** Tunnel tests ran on Linux loopback. Windows adapter routing and profile encryption still need verification on a Windows PC. [Download the Windows executable from Releases](https://github.com/faresbazed/Ragner-Rocket/releases/tag/v0.2.1). Sign in to GitHub with an account that can access this private repository. The executable includes the dashboard, Xray-core, SSH support, DNSTT, Slipstream and sing-box.
 
 ![Ragnar-Rocket connection dashboard](docs/dashboard.png)
 
-## Connect
+## Connect on Windows
 
 1. Download `ragnar-rocket-windows-amd64.exe`. For **Windows VPN**, right-click it and choose **Run as administrator**. For **Local proxy**, open it normally. The dashboard opens in a Microsoft Edge app window or your default browser.
 2. Choose a protocol and transport from the table below. Paste your link or enter your server details. Start with **1 session**.
@@ -32,7 +36,7 @@ Select **Save profile** to remember a configuration, including credentials, encr
 - HTTP payload accepts headers or a single `GET /path HTTP/1.1` Upgrade request to the configured host. `[host]`, `[port]` and `[crlf]` are supported. For SSH, leave it empty unless your server expects HTTP Upgrade. Ragnar-Panel uses `/ragnar-sshws` for raw SSH after 101, `/ragnar-sshwsf` for framed WebSocket. Xray headers require a WebSocket link. TLS certificates are verified; an SNI override only applies to TLS connections.
 - Xray UDP transports such as mKCP, Reality and external Shadowsocks plugins are unsupported. VPN mode uses a temporary Wintun adapter, forwards normal DNS via Cloudflare DoH through the tunnel and rejects other UDP on the adapter. Bootstrap DNS for the first hop can be direct. This is not a kill switch; Windows restores ordinary routing when the VPN stops. See [engine versions, source, licenses and routing](docs/engines.md) for details and the Slipstream runtime requirement.
 
-## Build from source
+## Build Windows from source
 
 Use Python 3.9+ and Go 1.26+. From the repository root:
 

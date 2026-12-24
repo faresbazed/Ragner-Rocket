@@ -230,7 +230,7 @@
               >
               <label
                 ><input type="radio" name="routing" value="vpn" /><span
-                  ><i data-icon="shield-check"></i>Windows VPN</span
+                  ><i data-icon="shield-check"></i><span id="vpnLabel">Windows VPN</span></span
                 ></label
               >
             </div>
@@ -289,7 +289,7 @@
       <form id="saveForm" hidden>
         <label for="name">Profile name</label
         ><input id="name" maxlength="40" placeholder="My server" required autocomplete="off" />
-        <p class="hint">
+        <p class="hint" id="saveHint">
           Saved on this PC, encrypted for your Windows account. Includes any link and password you
           entered.
         </p>
@@ -297,7 +297,7 @@
       </form>
       <div id="guide" hidden>
         <img src="logo.png" alt="Ragnar-Rocket" />
-        <h3>Connect your PC</h3>
+        <h3 id="guideTitle">Connect your PC</h3>
         <p>
           Select Xray and paste a share link, or choose SSH and enter your account details. Get the SSH
           host fingerprint from your server administrator.
@@ -318,7 +318,7 @@
           resources and count toward your server limits. A single download stream stays on one session.
         </p>
         <h3>Routing</h3>
-        <p>
+        <p id="routeGuide">
           Local proxy works with apps configured for SOCKS5. To route Windows TCP traffic, run
           Ragnar-Rocket as administrator and select Windows VPN. General UDP traffic is unsupported. Keep
           this window open while connected.

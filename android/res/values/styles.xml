@@ -1,0 +1,8 @@
+<resources>
+    <style name="RocketTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#081120</item>
+        <item name="android:statusBarColor">#081120</item>
+        <item name="android:navigationBarColor">#081120</item>
+        <item name="android:colorAccent">#69b7ff</item>
+    </style>
+</resources>

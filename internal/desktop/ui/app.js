@@ -1,7 +1,8 @@
 'use strict';
 
 const $ = (id) => document.getElementById(id);
-const token = location.hash.slice(1);
+const android = window.RocketAndroid;
+const token = android || location.hash.slice(1);
 history.replaceState(null, '', location.pathname);
 const form = $('setup');
 const transports = {
@@ -43,6 +44,11 @@ function notice(text, success = false) {
 }
 $('dismiss').onclick = () => notice('');
 async function api(op, data = {}) {
+  if (android) {
+    const reply = JSON.parse(android.call(op, JSON.stringify(data)));
+    if (reply.failed) throw Error(reply.failed);
+    return reply.value;
+  }
   if (!token) throw Error('Open Ragnar-Rocket again to start a new dashboard session.');
   const res = await fetch('/api/' + op, {
     method: 'POST',
@@ -103,7 +109,7 @@ $('quit').onclick = () =>
       $('modal').close();
       form.reset();
       saved = [];
-      document.body.replaceChildren();
+      document.body.textContent = '';
       const msg = document.createElement('p');
       msg.className = 'container';
       msg.textContent = 'Ragnar-Rocket has stopped. You can close this window.';
@@ -114,14 +120,15 @@ $('quit').onclick = () =>
 
 function routeName(mode) {
   if (mode.endsWith('-xray')) return names[mode];
-  const kind = Object.keys(transports).find((key) => Object.hasOwn(transports[key], mode));
+  const kind = Object.keys(transports).find((key) => Object.prototype.hasOwnProperty.call(transports[key], mode));
   return `${protocolNames[kind]} · ${names[mode]}`;
 }
 const radio = (name) => form.elements.namedItem(name);
 function modes(mode) {
   const kind = radio('protocol').value;
   const options = Object.entries(transports[kind]).map(([id, label]) => new Option(label, id));
-  $('transport').replaceChildren(...options);
+  $('transport').options.length = 0;
+  for (const option of options) $('transport').add(option);
   $('transport').value = mode || remembered[kind];
   configure();
 }
@@ -169,7 +176,9 @@ function updateRouting() {
         ? 'Open a website to check your VPN connection.'
         : 'Point an app at the SOCKS5 address and open a site to check the connection.'
       : vpn
-        ? info.admin
+        ? android
+          ? 'Routes Android TCP and DNS. Other UDP is blocked.'
+          : info.admin
           ? 'Routes Windows TCP and DNS. Other UDP is blocked.'
           : 'Exit and run as administrator to route Windows TCP and DNS.'
         : $('transport').value === 'local'
@@ -214,26 +223,28 @@ function reveal(button, visible) {
   const field = button.dataset.reveal;
   $(field).type = visible ? 'text' : 'password';
   button.setAttribute('aria-label', (visible ? 'Hide ' : 'Show ') + field);
-  button.replaceChildren(icon(visible ? 'eye-off' : 'eye'));
+  button.textContent = '';
+  button.append(icon(visible ? 'eye-off' : 'eye'));
 }
 document.querySelectorAll('[data-reveal]').forEach((button) => {
   button.onclick = () => reveal(button, $(button.dataset.reveal).type === 'password');
 });
 $('paste').onclick = async () => {
   try {
-    const text = (await navigator.clipboard.readText()).trim();
+    const text = (android ? await api('paste') : await navigator.clipboard.readText()).trim();
     if (!$('options').disabled && !$('linkRow').hidden) {
       $('link').value = text;
       $('link').focus();
     }
   } catch {
     $('link').focus();
-    notice('Press Ctrl+V in the share link field to paste.');
+    notice(android ? 'Touch and hold the link field to paste.' : 'Press Ctrl+V in the share link field to paste.');
   }
 };
 $('copy').onclick = async () => {
   try {
-    await navigator.clipboard.writeText($('address').textContent);
+    if (android) await api('copy', { address: $('address').textContent });
+    else await navigator.clipboard.writeText($('address').textContent);
     notice('Local address copied.', true);
   } catch {
     notice('Copy this SOCKS5 address: ' + $('address').textContent);
@@ -287,7 +298,7 @@ function load(p = {}) {
   $('heading').textContent = selected || 'Connection setup';
   document.querySelectorAll('[data-reveal]').forEach((button) => reveal(button, false));
   if (p.mode) {
-    radio('protocol').value = Object.keys(transports).find((k) => Object.hasOwn(transports[k], p.mode));
+    radio('protocol').value = Object.keys(transports).find((k) => Object.prototype.hasOwnProperty.call(transports[k], p.mode));
     radio('routing').value = p.vpn ? 'vpn' : 'proxy';
     for (const el of form.querySelectorAll('input[id], textarea')) {
       if (el.type === 'file' || !p[el.id]) continue;
@@ -309,10 +320,10 @@ function profiles(list) {
 }
 function library() {
   const list = $('list');
-  list.replaceChildren();
+  list.textContent = '';
   if (!saved.length) {
     const empty = document.createElement('p');
-    empty.textContent = 'No saved profiles yet. Use Save profile to keep your settings on this PC.';
+    empty.textContent = 'No saved profiles yet. Use Save profile to keep your settings on this device.';
     list.append(empty);
   }
   for (const p of saved) {
@@ -321,7 +332,7 @@ function library() {
     open.className = 'openProfile';
     open.textContent = p.name;
     const details = document.createElement('small');
-    details.textContent = `${routeName(p.mode)} · ${p.vpn ? 'Windows VPN' : 'Local proxy'}`;
+    details.textContent = `${routeName(p.mode)} · ${p.vpn ? (android ? 'Android VPN' : 'Windows VPN') : 'Local proxy'}`;
     open.append(details);
     open.onclick = () => load(p);
     const del = document.createElement('button');
@@ -331,7 +342,7 @@ function library() {
     del.onclick = () =>
       confirmAction(
         'Delete profile?',
-        `Remove “${p.name}” from this PC?`,
+        `Remove “${p.name}” from this device?`,
         'Delete profile',
         async () => {
           profiles(await api('delete', { name: p.name }));
@@ -434,7 +445,9 @@ function render(s) {
     : 'Waiting for incoming data';
   $('sessionStatus').textContent = online
     ? `${s.sessions} session${s.sessions === 1 ? '' : 's'} · ${activity}`
-    : s.admin
+    : android
+      ? 'Android'
+      : s.admin
       ? 'Administrator'
       : 'Standard user';
   if (s.error && knownError !== s.error) notice(s.error);
@@ -491,8 +504,17 @@ form.onsubmit = async (e) => {
     refresh();
   }
 };
-modes();
-adjust(1);
+if (android) {
+  document.querySelector('input[value="vpn"]').defaultChecked = true;
+  $('vpnLabel').textContent = 'Android VPN';
+  $('saveHint').textContent = 'Encrypted on this device with Android Keystore. Includes any link and password you entered.';
+  $('guideTitle').textContent = 'Connect your device';
+  $('routeGuide').textContent = 'Select Android VPN and allow the system request to route TCP and DNS from other apps. Other UDP is blocked. Local proxy works with apps configured for SOCKS5. You can leave the dashboard and disconnect from the notification.';
+  const current = JSON.parse(android.call('current', '{}')).value;
+  if (current) load(current);
+  else modes();
+} else modes();
+adjust($('sessions').value);
 $('save').disabled = $('profiles').disabled = true;
 refresh();
 if (token)

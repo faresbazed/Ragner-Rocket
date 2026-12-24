@@ -30,6 +30,9 @@ func binary(name string) (string, error) {
 	}
 	if runtime.GOOS == "windows" {
 		name += ".exe"
+	} else if runtime.GOOS == "android" {
+		// Only execute binaries installed by Android in nativeLibraryDir.
+		name = "lib" + strings.TrimSuffix(name, "-client") + ".so"
 	}
 	path := filepath.Join(dir, name)
 	if st, e := os.Stat(path); e != nil || !st.Mode().IsRegular() {

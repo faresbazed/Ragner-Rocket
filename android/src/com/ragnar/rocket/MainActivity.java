@@ -1,0 +1,191 @@
+package com.ragnar.rocket;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.net.VpnService;
+import android.os.Build;
+import android.os.Bundle;
+import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.view.WindowInsets;
+import android.view.View;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import org.json.JSONObject;
+
+public final class MainActivity extends Activity {
+    private static final int VPN = 1, FILE = 2, NOTIFICATIONS = 3;
+    private static final String ORIGIN = "https://appassets.androidplatform.net/";
+    private WebView web;
+    private RocketService.Connection pending;
+    private ValueCallback<Uri[]> file;
+    private String version;
+
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        try { version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
+        catch (PackageManager.NameNotFoundException e) { throw new IllegalStateException(e); }
+        web = new WebView(this);
+        web.setBackgroundColor(0xff081120);
+        web.setSaveEnabled(false);
+        web.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+        if (Build.VERSION.SDK_INT >= 35) {
+            web.setOnApplyWindowInsetsListener((v, insets) -> {
+                android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() |
+                    WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                return WindowInsets.CONSUMED;
+            });
+        }
+        setContentView(web);
+        WebSettings settings = web.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        // Serve only packaged files. Every other request receives an empty response.
+        web.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest request) { return true; }
+            @Override public WebResourceResponse shouldInterceptRequest(WebView w, WebResourceRequest request) {
+                String url = request.getUrl().toString();
+                if (url.startsWith(ORIGIN)) {
+                    String path = url.substring(ORIGIN.length());
+                    if (path.matches("[a-z0-9-]+\\.(html|css|js|svg|png|woff2|ico)")) {
+                        String ext = path.substring(path.lastIndexOf('.') + 1);
+                        String mime;
+                        switch (ext) {
+                            case "svg": mime = "image/svg+xml"; break;
+                            case "png": mime = "image/png"; break;
+                            case "ico": mime = "image/x-icon"; break;
+                            case "woff2": mime = "font/woff2"; break;
+                            case "js": mime = "text/javascript"; break;
+                            default: mime = "text/" + ext;
+                        }
+                        try {
+                            return new WebResourceResponse(mime, mime.startsWith("text/") ? "UTF-8" : null,
+                                200, "OK", Collections.singletonMap("Content-Security-Policy",
+                                "default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'; connect-src 'none'"),
+                                getAssets().open("ui/" + path));
+                        } catch (IOException ignored) { }
+                    }
+                }
+                return new WebResourceResponse("text/plain", "UTF-8", null);
+            }
+        });
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onShowFileChooser(WebView w, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                if (file != null) file.onReceiveValue(null);
+                file = callback;
+                try {
+                    startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
+                        .addCategory(Intent.CATEGORY_OPENABLE), FILE);
+                } catch (RuntimeException e) { file = null; return false; }
+                return true;
+            }
+        });
+        web.addJavascriptInterface(new Dashboard(), "RocketAndroid");
+        web.loadUrl(ORIGIN + "index.html");
+    }
+
+    private void connect(RocketService.Connection c) {
+        pending = c;
+        try {
+            Intent permission = c.vpn ? VpnService.prepare(this) : null;
+            if (permission != null) startActivityForResult(permission, VPN);
+            else startTunnel();
+        } catch (RuntimeException e) {
+            RocketService.denied(c, "Android could not request VPN permission.");
+            pending = null;
+        }
+    }
+
+    private void startTunnel() {
+        try {
+            startForegroundService(new Intent(this, RocketService.class).setAction("start"));
+        } catch (RuntimeException e) {
+            RocketService.denied(pending, "Android could not start the connection service.");
+            return;
+        } finally { pending = null; }
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            && !getPreferences(0).getBoolean("asked", false)) {
+            getPreferences(0).edit().putBoolean("asked", true).apply();
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATIONS);
+        }
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == VPN && pending != null) {
+            if (result == RESULT_OK) startTunnel();
+            else {
+                RocketService.denied(pending, "VPN permission was declined. Tap Connect to try again.");
+                pending = null;
+            }
+        } else if (request == FILE && file != null) {
+            Uri uri = result == RESULT_OK && data != null ? data.getData() : null;
+            file.onReceiveValue(uri != null && "content".equals(uri.getScheme()) ? new Uri[]{uri} : null);
+            file = null;
+        }
+    }
+
+    @Override protected void onDestroy() {
+        if (pending != null) RocketService.denied(pending, "VPN permission was cancelled.");
+        if (file != null) file.onReceiveValue(null);
+        web.removeJavascriptInterface("RocketAndroid");
+        web.destroy();
+        super.onDestroy();
+    }
+
+    private final class Dashboard {
+        @JavascriptInterface public String call(String op, String raw) {
+            try {
+                if (raw.getBytes(StandardCharsets.UTF_8).length > 131072) return error("Profile too large.");
+                JSONObject p = new JSONObject(raw);
+                Object result = new JSONObject();
+                switch (op) {
+                    case "status": result = RocketService.status(version); break;
+                    case "current": result = RocketService.current(); break;
+                    case "save": case "profiles": case "delete":
+                        result = Profiles.update(MainActivity.this, op, p); break;
+                    case "connect":
+                        if (p.optBoolean("vpn") && p.optString("mode").equals("local"))
+                            return error("External endpoints require local proxy mode.");
+                        RocketService.Connection c = RocketService.reserve(p);
+                        runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) RocketService.denied(c, "Connection cancelled.");
+                            else connect(c);
+                        });
+                        break;
+                    case "disconnect": RocketService.disconnect(); break;
+                    case "quit": RocketService.disconnect(); runOnUiThread(MainActivity.this::finishAndRemoveTask); break;
+                    case "paste":
+                        ClipData clip = getSystemService(ClipboardManager.class).getPrimaryClip();
+                        if (clip == null || clip.getItemCount() == 0 || clip.getItemAt(0).getText() == null)
+                            return error("Copy your share link first.");
+                        result = clip.getItemAt(0).getText().toString(); break;
+                    case "copy":
+                        getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("SOCKS5", p.getString("address")));
+                        break;
+                    default: return error("Unknown action.");
+                }
+                return new JSONObject().put("value", result == null ? JSONObject.NULL : result).toString();
+            } catch (Exception | LinkageError e) {
+                return error(op.equals("save") || op.equals("delete") || op.equals("profiles") ?
+                    "Cannot access encrypted profiles. Check device storage and the 50 profile limit." : "Cannot complete this action. Please try again.");
+            }
+        }
+        private String error(String text) { return "{\"failed\":" + JSONObject.quote(text) + "}"; }
+    }
+}
