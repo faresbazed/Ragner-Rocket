@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Ragnar-Rocket</title>
+    <link rel="icon" href="favicon.ico" />
+    <link rel="stylesheet" href="style.css" />
+    <script defer src="app.js"></script>
+  </head>
+  <body data-state="idle">
+    <header>
+      <div class="container toolbar">
+        <div class="brand">
+          <img src="mark.png" alt="" /><span>RAGNAR<span>ROCKET</span></span>
+        </div>
+        <nav aria-label="App">
+          <button class="quiet" id="profiles">
+            <i data-icon="bookmark"></i>Profiles<span id="count" hidden></span>
+          </button>
+          <button class="icon" id="help" aria-label="Setup guide" title="Setup guide">
+            <i data-icon="circle-question-mark"></i>
+          </button>
+          <span class="separator"></span>
+          <button class="icon" id="quit" aria-label="Quit Ragnar-Rocket" title="Quit Ragnar-Rocket">
+            <i data-icon="log-out"></i>
+          </button>
+        </nav>
+      </div>
+    </header>
+    <main class="container">
+      <section id="monitor" aria-label="Connection monitor">
+        <div class="sky">
+          <div class="status" role="status">
+            <span class="lamp"></span><span id="state">Starting app</span>
+          </div>
+          <div class="timer" id="timer">00:00:00</div>
+          <div class="dial">
+            <div class="orbit"></div>
+            <div class="ticks"></div>
+            <button id="power" type="submit" form="setup" disabled>
+              <i data-icon="power"></i><span id="action">Connect</span>
+            </button>
+          </div>
+          <div id="routeLabel"><i data-icon="route"></i><span id="route">Xray · Direct</span></div>
+        </div>
+        <div class="metrics">
+          <div>
+            <div class="metricTitle"><i data-icon="arrow-down"></i>Download</div>
+            <strong id="down">0</strong> <span id="downUnit">B/s</span>
+          </div>
+          <div>
+            <div class="metricTitle"><i data-icon="arrow-up"></i>Upload</div>
+            <strong id="up">0</strong> <span id="upUnit">B/s</span>
+          </div>
+        </div>
+        <div class="listener">
+          <div><i data-icon="ethernet-port"></i><span id="listenerMode">SOCKS5</span></div>
+          <button class="quiet" id="copy" title="Copy local address">
+            <span id="address">127.0.0.1:1080</span><i data-icon="copy"></i>
+          </button>
+        </div>
+      </section>
+      <form id="setup" autocomplete="off" novalidate>
+        <div class="heading">
+          <h1 id="heading">Connection setup</h1>
+          <button type="button" class="accent" id="save">
+            <i data-icon="bookmark"></i>Save profile
+          </button>
+        </div>
+        <fieldset id="options" disabled>
+          <div class="block">
+            <div class="label" id="protocolLabel">Protocol</div>
+            <div class="choices" role="radiogroup" aria-labelledby="protocolLabel">
+              <label
+                ><input type="radio" name="protocol" value="xray" checked /><span
+                  ><i data-icon="zap"></i>Xray</span
+                ></label
+              >
+              <label
+                ><input type="radio" name="protocol" value="ssh" /><span
+                  ><i data-icon="square-terminal"></i>SSH</span
+                ></label
+              >
+              <label
+                ><input type="radio" name="protocol" value="local" /><span
+                  ><i data-icon="network"></i>SOCKS5</span
+                ></label
+              >
+            </div>
+          </div>
+          <div class="block" id="transportRow">
+            <label for="transport">Transport</label>
+            <div class="select">
+              <i data-icon="route"></i
+              ><select id="transport"></select
+              ><i data-icon="chevron-down"></i>
+            </div>
+          </div>
+          <div id="linkRow" class="block">
+            <label for="link">Xray share link</label>
+            <div class="entry">
+              <input
+                type="password"
+                id="link"
+                placeholder="vless://, vmess://, trojan:// or ss://"
+                spellcheck="false"
+                autocomplete="off"
+                required
+              /><button type="button" class="icon" data-reveal="link" aria-label="Show link">
+                <i data-icon="eye"></i></button
+              ><button type="button" id="paste" class="accent">
+                <i data-icon="clipboard-paste"></i>Paste
+              </button>
+            </div>
+          </div>
+          <div class="block" id="dnsRows" hidden>
+            <div class="pair">
+              <div>
+                <label for="ns" id="domainLabel">Tunnel domain</label
+                ><input id="ns" placeholder="t.example.com" spellcheck="false" required />
+              </div>
+              <div>
+                <label for="resolver">DNS resolver</label
+                ><input id="resolver" placeholder="IP:port" spellcheck="false" required />
+              </div>
+            </div>
+            <div id="keyRow" class="block">
+              <label for="pubkey">SlowDNS public key</label
+              ><input id="pubkey" placeholder="64 hexadecimal characters" spellcheck="false" required />
+            </div>
+            <div id="certRow" class="block">
+              <div class="line">
+                <label for="cert">Slipstream certificate</label
+                ><label class="accent file" for="certFile"
+                  ><i data-icon="folder-open"></i>Load file<input
+                    id="certFile"
+                    type="file"
+                    accept=".pem,.crt,.cer,.txt"
+                /></label>
+              </div>
+              <textarea
+                id="cert"
+                rows="3"
+                placeholder="Paste the server certificate"
+                spellcheck="false"
+                required
+              ></textarea>
+            </div>
+          </div>
+          <div id="sshRows" class="block" hidden>
+            <p id="slowNote" class="hint">
+              SlowDNS forwards to SSH. Use the account and SSH fingerprint from your server.
+            </p>
+            <div id="hostRow" class="pair host">
+              <div>
+                <label for="host">SSH host</label
+                ><input id="host" placeholder="Server IP or hostname" spellcheck="false" required />
+              </div>
+              <div>
+                <label for="sshPort">Port</label
+                ><input id="sshPort" type="number" value="22" min="1" max="65535" required />
+              </div>
+            </div>
+            <div class="pair block">
+              <div>
+                <label for="username">Username</label><input id="username" spellcheck="false" required />
+              </div>
+              <div>
+                <label for="password">Password</label>
+                <div class="entry">
+                  <input id="password" type="password" autocomplete="new-password" required /><button
+                    type="button"
+                    class="icon"
+                    data-reveal="password"
+                    aria-label="Show password"
+                  >
+                    <i data-icon="eye"></i>
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div class="block">
+              <label for="fingerprint">SSH host key fingerprint</label
+              ><input id="fingerprint" placeholder="SHA256:…" spellcheck="false" required />
+            </div>
+          </div>
+          <div class="block" id="endpointsRow" hidden>
+            <label for="endpoints">Local SOCKS5 endpoints</label
+            ><textarea
+              id="endpoints"
+              rows="3"
+              placeholder="127.0.0.1:1081&#10;127.0.0.1:1082"
+              spellcheck="false"
+              required
+            ></textarea>
+            <p class="hint">One running proxy per line. Each endpoint counts as one session.</p>
+          </div>
+          <div id="sessionRow" class="block">
+            <div class="line">
+              <label for="sessions">Sessions</label
+              ><button class="icon tiny" id="sessionHelp" type="button" aria-label="How sessions work">
+                <i data-icon="circle-question-mark"></i>
+              </button>
+              <div class="stepper">
+                <button class="icon" id="minus" type="button" aria-label="Fewer sessions">
+                  <i data-icon="minus"></i></button
+                ><input id="sessions" type="number" min="1" max="32" value="1" required /><button
+                  class="icon"
+                  id="plus"
+                  type="button"
+                  aria-label="More sessions"
+                >
+                  <i data-icon="plus"></i>
+                </button>
+              </div>
+            </div>
+            <input id="slider" type="range" min="1" max="32" value="1" aria-label="Number of sessions" />
+            <div class="scale" aria-hidden="true">
+              <span>1</span><span>8</span><span>16</span><span>24</span><span>32</span>
+            </div>
+          </div>
+          <div class="block">
+            <div class="label" id="routingLabel">Routing</div>
+            <div class="choices" role="radiogroup" aria-labelledby="routingLabel">
+              <label
+                ><input type="radio" name="routing" value="proxy" checked /><span
+                  ><i data-icon="cable"></i>Local proxy</span
+                ></label
+              >
+              <label
+                ><input type="radio" name="routing" value="vpn" /><span
+                  ><i data-icon="shield-check"></i>Windows VPN</span
+                ></label
+              >
+            </div>
+            <p class="hint" id="routingHint">Set apps to use the local SOCKS5 address.</p>
+          </div>
+          <details id="advanced">
+            <summary>
+              <i data-icon="sliders-horizontal"></i>Advanced settings<i data-icon="chevron-down"></i>
+            </summary>
+            <div class="block" id="sniRow">
+              <label for="sni">TLS server name (SNI) <small>Optional</small></label
+              ><input id="sni" spellcheck="false" placeholder="Use the original server name" />
+            </div>
+            <div class="block" id="proxyRow">
+              <label for="proxy">Upstream proxy <small>Optional</small></label>
+              <div class="entry">
+                <input
+                  id="proxy"
+                  type="password"
+                  spellcheck="false"
+                  placeholder="http://, https:// or socks5://host:port"
+                /><button type="button" class="icon" data-reveal="proxy" aria-label="Show proxy">
+                  <i data-icon="eye"></i>
+                </button>
+              </div>
+            </div>
+            <div class="block" id="payloadRow">
+              <label for="payload">HTTP payload <small>Optional</small></label
+              ><textarea spellcheck="false" id="payload" rows="4"></textarea>
+              <p id="payloadHint" class="hint"></p>
+            </div>
+            <div class="block">
+              <label for="port">Local SOCKS5 port</label
+              ><input id="port" type="number" min="1024" max="65535" value="1080" required />
+            </div>
+          </details>
+        </fieldset>
+      </form>
+    </main>
+    <footer class="container">
+      <span id="sessionStatus"></span><span>Ragnar-Rocket <span id="version"></span></span>
+    </footer>
+    <div id="notice" hidden>
+      <i data-icon="circle-alert"></i><span role="alert" id="message"></span
+      ><button class="icon" id="dismiss" aria-label="Dismiss"><i data-icon="x"></i></button>
+    </div>
+    <dialog id="modal" aria-labelledby="title">
+      <div class="heading">
+        <h2 id="title"></h2>
+        <button id="close" class="icon" aria-label="Close"><i data-icon="x"></i></button>
+      </div>
+      <div id="library" hidden>
+        <div id="list"></div>
+        <button class="primary" id="new"><i data-icon="plus"></i>New connection</button>
+      </div>
+      <form id="saveForm" hidden>
+        <label for="name">Profile name</label
+        ><input id="name" maxlength="40" placeholder="My server" required autocomplete="off" />
+        <p class="hint">
+          Saved on this PC, encrypted for your Windows account. Includes any link and password you
+          entered.
+        </p>
+        <button class="primary" id="saveButton">Save profile</button>
+      </form>
+      <div id="guide" hidden>
+        <img src="logo.png" alt="Ragnar-Rocket" />
+        <h3>Connect your PC</h3>
+        <p>
+          Select Xray and paste a share link, or choose SSH and enter your account details. Get the SSH
+          host fingerprint from your server administrator.
+        </p>
+        <p>
+          Xray connects to the remote server when an app sends traffic. A ready proxy or running adapter
+          means the local service started.
+        </p>
+        <h3>DNS transports</h3>
+        <p>
+          SlowDNS needs a delegated domain, public key, resolver and SSH login. Slipstream needs a
+          domain, resolver and server certificate. Both require a matching server. For Xray, select the
+          transport under Xray. For Slipstream alone, choose SOCKS5.
+        </p>
+        <h3>Sessions</h3>
+        <p>
+          Start with one. Additional sessions distribute separate TCP connections. They use more
+          resources and count toward your server limits. A single download stream stays on one session.
+        </p>
+        <h3>Routing</h3>
+        <p>
+          Local proxy works with apps configured for SOCKS5. To route Windows TCP traffic, run
+          Ragnar-Rocket as administrator and select Windows VPN. General UDP traffic is unsupported. Keep
+          this window open while connected.
+        </p>
+      </div>
+      <div id="confirm" hidden>
+        <p id="prompt"></p>
+        <button class="primary" id="accept"></button>
+      </div>
+      <p id="dialogError" role="alert" hidden></p>
+    </dialog>
+  </body>
+</html>

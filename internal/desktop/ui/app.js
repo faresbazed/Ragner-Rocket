@@ -1,0 +1,504 @@
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+const token = location.hash.slice(1);
+history.replaceState(null, '', location.pathname);
+const form = $('setup');
+const transports = {
+  xray: { xray: 'Direct', 'slowdns-xray': 'SlowDNS + Xray', 'slipstream-xray': 'Slipstream + Xray' },
+  ssh: { ssh: 'Direct', tls: 'SSL / TLS', ws: 'WebSocket', slowdns: 'SlowDNS' },
+  local: { slipstream: 'Slipstream', local: 'Local endpoints' },
+};
+const protocolNames = { xray: 'Xray', ssh: 'SSH', local: 'SOCKS5' };
+const names = Object.assign({}, ...Object.values(transports));
+const remembered = { xray: 'xray', ssh: 'ssh', local: 'slipstream' };
+let state = 'loading',
+  info = {},
+  saved = [],
+  selected = '',
+  last = null,
+  knownError = '',
+  busy = false,
+  generation = 0,
+  timer,
+  noticeTimer;
+
+function icon(name) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  const use = document.createElementNS(ns, 'use');
+  use.setAttribute('href', 'icons.svg#' + name);
+  svg.setAttribute('aria-hidden', 'true');
+  svg.append(use);
+  return svg;
+}
+document.querySelectorAll('[data-icon]').forEach((el) => el.replaceWith(icon(el.dataset.icon)));
+function notice(text, success = false) {
+  clearTimeout(noticeTimer);
+  $('message').textContent = text;
+  $('notice').classList.toggle('success', success);
+  $('notice').firstElementChild.replaceWith(icon(success ? 'circle-check' : 'circle-alert'));
+  $('notice').hidden = !text;
+  if (success) noticeTimer = setTimeout(() => ($('notice').hidden = true), 3000);
+}
+$('dismiss').onclick = () => notice('');
+async function api(op, data = {}) {
+  if (!token) throw Error('Open Ragnar-Rocket again to start a new dashboard session.');
+  const res = await fetch('/api/' + op, {
+    method: 'POST',
+    headers: { 'X-Rocket': token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (res.status === 403) throw Error('Session expired. Reopen Ragnar-Rocket.');
+  const reply = await res.json();
+  if (!res.ok) throw Error(reply.error || 'The request could not be completed.');
+  return reply;
+}
+function showDialog(id, title) {
+  for (const part of ['library', 'saveForm', 'guide', 'confirm']) $(part).hidden = part !== id;
+  $('title').textContent = title;
+  $('dialogError').hidden = true;
+  $('modal').showModal();
+  $('modal').scrollTop = 0;
+}
+function dialogError(error) {
+  $('dialogError').textContent = error.message;
+  $('dialogError').hidden = false;
+}
+$('close').onclick = () => $('modal').close();
+$('modal').onclick = (e) => {
+  const box = $('modal').getBoundingClientRect();
+  if (
+    e.target === $('modal') &&
+    (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom)
+  )
+    $('modal').close();
+};
+$('sessionHelp').onclick = $('help').onclick = () => showDialog('guide', 'Setup guide');
+function confirmAction(title, description, action, callback) {
+  $('prompt').textContent = description;
+  $('accept').textContent = action;
+  $('accept').onclick = async () => {
+    $('accept').disabled = true;
+    try {
+      await callback();
+    } catch (e) {
+      dialogError(e);
+    } finally {
+      $('accept').disabled = false;
+    }
+  };
+  showDialog('confirm', title);
+}
+$('quit').onclick = () =>
+  confirmAction(
+    'Quit Ragnar-Rocket?',
+    'This closes the local proxy and stops all sessions. Unsaved settings will be lost.',
+    'Quit app',
+    async () => {
+      await api('quit');
+      clearTimeout(timer);
+      generation++;
+      $('modal').close();
+      form.reset();
+      saved = [];
+      document.body.replaceChildren();
+      const msg = document.createElement('p');
+      msg.className = 'container';
+      msg.textContent = 'Ragnar-Rocket has stopped. You can close this window.';
+      document.body.append(msg);
+      window.close();
+    },
+  );
+
+function routeName(mode) {
+  if (mode.endsWith('-xray')) return names[mode];
+  const kind = Object.keys(transports).find((key) => Object.hasOwn(transports[key], mode));
+  return `${protocolNames[kind]} · ${names[mode]}`;
+}
+const radio = (name) => form.elements.namedItem(name);
+function modes(mode) {
+  const kind = radio('protocol').value;
+  const options = Object.entries(transports[kind]).map(([id, label]) => new Option(label, id));
+  $('transport').replaceChildren(...options);
+  $('transport').value = mode || remembered[kind];
+  configure();
+}
+function display(id, visible) {
+  $(id).hidden = !visible;
+}
+function configure() {
+  const mode = $('transport').value;
+  const slow = mode.startsWith('slowdns'),
+    slip = mode.startsWith('slipstream');
+  const xr = mode.includes('xray'),
+    local = mode === 'local',
+    ssh = slow || (!xr && !local && !slip);
+  remembered[radio('protocol').value] = mode;
+  display('linkRow', xr);
+  display('dnsRows', slow || slip);
+  display('keyRow', slow);
+  display('certRow', slip);
+  display('sshRows', ssh);
+  display('hostRow', !slow);
+  display('slowNote', slow);
+  display('sniRow', xr || mode === 'tls' || mode === 'ws');
+  display('endpointsRow', local);
+  display('sessionRow', !local);
+  display('payloadRow', xr || (ssh && !slow));
+  display('proxyRow', !local);
+  $('domainLabel').textContent = slow ? 'SlowDNS domain' : 'Slipstream domain';
+  $('resolver').placeholder = slow ? 'IP:port or HTTPS URL' : 'Resolver IP:port';
+  $('payload').placeholder = xr
+    ? 'X-Header: value'
+    : `GET /ragnar-sshws${mode === 'ws' ? 'f' : ''} HTTP/1.1\nHost: [host]`;
+  $('payloadHint').textContent = xr
+    ? 'WebSocket links only. Enter headers or one GET request for the configured host.'
+    : 'One HTTP Upgrade request or headers. Supports [host], [port] and [crlf]. Leave blank for the default handshake.';
+  if (local) radio('routing').value = 'proxy';
+  document.querySelector('input[value="vpn"]').disabled = local;
+  if (state === 'idle' || state === 'loading') $('route').textContent = routeName(mode);
+  updateRouting();
+}
+function updateRouting() {
+  const vpn = radio('routing').value === 'vpn';
+  $('routingHint').textContent =
+    info.state === 'online' && !info.stats.down
+      ? vpn
+        ? 'Open a website to check your VPN connection.'
+        : 'Point an app at the SOCKS5 address and open a site to check the connection.'
+      : vpn
+        ? info.admin
+          ? 'Routes Windows TCP and DNS. Other UDP is blocked.'
+          : 'Exit and run as administrator to route Windows TCP and DNS.'
+        : $('transport').value === 'local'
+          ? 'External endpoints work in local proxy mode only.'
+          : 'Set apps to use the local SOCKS5 address.';
+  $('address').textContent = `127.0.0.1:${info.port || $('port').value || '—'}`;
+  $('listenerMode').textContent = (info.port ? info.vpn : vpn) ? 'VPN + SOCKS5' : 'SOCKS5';
+}
+radio('protocol').forEach(
+  (el) =>
+    (el.onchange = () => {
+      for (const id of ['sni', 'payload', 'proxy']) $(id).value = '';
+      modes();
+    }),
+);
+radio('routing').forEach((el) => (el.onchange = updateRouting));
+$('transport').onchange = () => {
+  if (radio('protocol').value === 'ssh') {
+    $('sni').value = '';
+    $('payload').value = '';
+  }
+  const port = $('sshPort');
+  if (['22', '443', '80'].includes(port.value))
+    port.value = { tls: 443, ws: 443 }[$('transport').value] || 22;
+  configure();
+};
+$('port').oninput = updateRouting;
+function adjust(value, fromInput = false) {
+  const n = Math.min(32, Math.max(1, Math.round(Number(value)) || 1));
+  if (!fromInput) $('sessions').value = n;
+  $('slider').value = n;
+  $('slider').style.setProperty('--position', ((n - 1) * 100) / 31 + '%');
+  $('minus').disabled = n === 1;
+  $('plus').disabled = n === 32;
+}
+$('slider').oninput = () => adjust($('slider').value);
+$('sessions').oninput = () => adjust($('sessions').value, true);
+$('sessions').onchange = () => adjust($('sessions').value);
+$('minus').onclick = () => adjust(Number($('sessions').value) - 1);
+$('plus').onclick = () => adjust(Number($('sessions').value) + 1);
+function reveal(button, visible) {
+  const field = button.dataset.reveal;
+  $(field).type = visible ? 'text' : 'password';
+  button.setAttribute('aria-label', (visible ? 'Hide ' : 'Show ') + field);
+  button.replaceChildren(icon(visible ? 'eye-off' : 'eye'));
+}
+document.querySelectorAll('[data-reveal]').forEach((button) => {
+  button.onclick = () => reveal(button, $(button.dataset.reveal).type === 'password');
+});
+$('paste').onclick = async () => {
+  try {
+    const text = (await navigator.clipboard.readText()).trim();
+    if (!$('options').disabled && !$('linkRow').hidden) {
+      $('link').value = text;
+      $('link').focus();
+    }
+  } catch {
+    $('link').focus();
+    notice('Press Ctrl+V in the share link field to paste.');
+  }
+};
+$('copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($('address').textContent);
+    notice('Local address copied.', true);
+  } catch {
+    notice('Copy this SOCKS5 address: ' + $('address').textContent);
+  }
+};
+$('certFile').onchange = async () => {
+  const file = $('certFile').files[0];
+  $('certFile').value = '';
+  if (!file) return;
+  if (file.size > 32000) return notice('Select a certificate smaller than 32 KB.');
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if ($('options').disabled || $('certRow').hidden) return;
+    $('cert').value =
+      bytes[0] === 48 ? btoa(String.fromCharCode(...bytes)) : new TextDecoder().decode(bytes).trim();
+  } catch {
+    notice('Could not open this certificate. Paste its contents instead.');
+  }
+};
+
+function collect(check) {
+  const p = { mode: $('transport').value, vpn: radio('routing').value === 'vpn', name: selected };
+  for (const el of form.querySelectorAll('input[id], textarea')) {
+    if (el.closest('[hidden]') || el.type === 'file' || el.type === 'range') continue;
+    const raw = el.id === 'password' ? el.value : el.value.trim();
+    if ((check || el.type === 'number') && (!el.checkValidity() || (el.required && !raw))) {
+      if (el.closest('details')) $('advanced').open = true;
+      el.focus();
+      const label = form.querySelector(`label[for="${el.id}"]`).textContent.trim();
+      notice(`${label}: ${el.validationMessage || 'Please fill out this field.'}`);
+      return;
+    }
+    p[el.id] = el.type === 'number' ? Number(raw) : raw;
+  }
+  if (p.mode === 'local') {
+    p.endpoints = p.endpoints
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    p.sessions = p.endpoints.length;
+    if (check && (p.sessions < 1 || p.sessions > 32)) {
+      notice('Enter between 1 and 32 endpoints.');
+      return;
+    }
+  }
+  return p;
+}
+function load(p = {}) {
+  form.reset();
+  selected = p.name || '';
+  $('heading').textContent = selected || 'Connection setup';
+  document.querySelectorAll('[data-reveal]').forEach((button) => reveal(button, false));
+  if (p.mode) {
+    radio('protocol').value = Object.keys(transports).find((k) => Object.hasOwn(transports[k], p.mode));
+    radio('routing').value = p.vpn ? 'vpn' : 'proxy';
+    for (const el of form.querySelectorAll('input[id], textarea')) {
+      if (el.type === 'file' || !p[el.id]) continue;
+      el.value = el.id === 'endpoints' ? p.endpoints.join('\n') : p[el.id];
+    }
+  } else {
+    Object.assign(remembered, { xray: 'xray', ssh: 'ssh', local: 'slipstream' });
+  }
+  $('advanced').open = false;
+  modes(p.mode);
+  adjust(p.sessions || 1);
+  $('modal').close();
+  notice('');
+}
+function profiles(list) {
+  saved = list || [];
+  $('count').textContent = saved.length;
+  $('count').hidden = !saved.length;
+}
+function library() {
+  const list = $('list');
+  list.replaceChildren();
+  if (!saved.length) {
+    const empty = document.createElement('p');
+    empty.textContent = 'No saved profiles yet. Use Save profile to keep your settings on this PC.';
+    list.append(empty);
+  }
+  for (const p of saved) {
+    const row = document.createElement('div');
+    const open = document.createElement('button');
+    open.className = 'openProfile';
+    open.textContent = p.name;
+    const details = document.createElement('small');
+    details.textContent = `${routeName(p.mode)} · ${p.vpn ? 'Windows VPN' : 'Local proxy'}`;
+    open.append(details);
+    open.onclick = () => load(p);
+    const del = document.createElement('button');
+    del.className = 'icon';
+    del.setAttribute('aria-label', 'Delete ' + p.name);
+    del.append(icon('trash-2'));
+    del.onclick = () =>
+      confirmAction(
+        'Delete profile?',
+        `Remove “${p.name}” from this PC?`,
+        'Delete profile',
+        async () => {
+          profiles(await api('delete', { name: p.name }));
+          if (selected === p.name) {
+            selected = '';
+            $('heading').textContent = 'Connection setup';
+          }
+          library();
+        },
+      );
+    row.append(icon('bookmark'), open, del);
+    list.append(row);
+  }
+  showDialog('library', 'Profiles');
+}
+$('profiles').onclick = library;
+$('new').onclick = () => load();
+function saveLabel() {
+  $('saveButton').textContent = saved.some(
+    (p) => p.name.toLowerCase() === $('name').value.trim().toLowerCase(),
+  )
+    ? 'Update profile'
+    : 'Save profile';
+}
+$('save').onclick = () => {
+  if (!collect(false)) return;
+  $('name').value = selected;
+  saveLabel();
+  showDialog('saveForm', 'Save profile');
+  $('name').focus();
+};
+$('name').oninput = saveLabel;
+$('saveForm').onsubmit = async (e) => {
+  e.preventDefault();
+  const p = collect(false);
+  if (!p) return;
+  p.name = $('name').value.trim();
+  $('saveButton').disabled = true;
+  try {
+    profiles(await api('save', p));
+    selected = p.name;
+    $('heading').textContent = selected;
+    $('modal').close();
+    notice('Profile saved.', true);
+  } catch (error) {
+    dialogError(error);
+  } finally {
+    $('saveButton').disabled = false;
+  }
+};
+
+function rate(id, bytes) {
+  let index = 0;
+  while (bytes >= 1024 && index < 3) {
+    index++;
+    bytes /= 1024;
+  }
+  $(id).textContent = bytes.toFixed(index && bytes < 100 ? 1 : 0);
+  $(id + 'Unit').textContent = ['B/s', 'KB/s', 'MB/s', 'GB/s'][index];
+}
+function render(s) {
+  info = s;
+  state = s.state;
+  document.body.dataset.state = state;
+  const idle = state === 'idle',
+    online = state === 'online';
+  $('state').textContent = {
+    idle: 'Disconnected',
+    starting: 'Connecting…',
+    online: s.vpn ? 'VPN running' : 'Proxy ready',
+    stopping: 'Disconnecting…',
+  }[state];
+  $('action').textContent = {
+    idle: 'Connect',
+    starting: 'Cancel',
+    online: 'Disconnect',
+    stopping: 'Stopping…',
+  }[state];
+  $('options').disabled = $('profiles').disabled = !idle;
+  $('save').disabled = !idle;
+  $('power').disabled = busy || state === 'stopping';
+  $('version').textContent = 'v' + s.version;
+  $('timer').textContent = [
+    Math.floor(s.seconds / 3600),
+    Math.floor(s.seconds / 60) % 60,
+    s.seconds % 60,
+  ]
+    .map((n) => String(n).padStart(2, '0'))
+    .join(':');
+  $('route').textContent = routeName(s.mode || $('transport').value);
+  const now = performance.now();
+  for (const key of ['down', 'up']) {
+    const speed =
+      online && last ? (1000 * (s.stats[key] - last[key])) / Math.max(1, now - last.time) : 0;
+    rate(key, Math.max(0, speed));
+  }
+  last = online ? { time: now, ...s.stats } : null;
+  const activity = s.stats.down
+    ? `${s.stats.active} active stream${s.stats.active === 1 ? '' : 's'}`
+    : 'Waiting for incoming data';
+  $('sessionStatus').textContent = online
+    ? `${s.sessions} session${s.sessions === 1 ? '' : 's'} · ${activity}`
+    : s.admin
+      ? 'Administrator'
+      : 'Standard user';
+  if (s.error && knownError !== s.error) notice(s.error);
+  knownError = s.error;
+  updateRouting();
+}
+async function refresh() {
+  const seq = ++generation;
+  clearTimeout(timer);
+  try {
+    const s = await api('status');
+    if (seq !== generation) return;
+    if (state === 'lost') notice('');
+    render(s);
+  } catch (e) {
+    if (seq !== generation) return;
+    state = 'lost';
+    document.body.dataset.state = state;
+    last = null;
+    rate('up', 0);
+    rate('down', 0);
+    $('sessionStatus').textContent = 'Connection status unknown';
+    $('state').textContent = 'App unavailable';
+    $('power').disabled = $('options').disabled = $('save').disabled = $('profiles').disabled = true;
+    $('action').textContent = 'Offline';
+    notice(
+      e instanceof TypeError
+        ? 'Cannot reach the local app. Reopen Ragnar-Rocket if it has stopped.'
+        : e.message,
+    );
+  } finally {
+    if (token && seq === generation)
+      timer = setTimeout(refresh, ['starting', 'stopping'].includes(state) ? 300 : 1000);
+  }
+}
+form.onsubmit = async (e) => {
+  e.preventDefault();
+  if (busy || !['idle', 'starting', 'online'].includes(state)) return;
+  const connecting = state === 'idle';
+  const p = connecting ? collect(true) : {};
+  if (!p) return;
+  busy = true;
+  ++generation;
+  clearTimeout(timer);
+  notice('');
+  $('power').disabled = $('options').disabled = $('profiles').disabled = $('save').disabled = true;
+  try {
+    await api(connecting ? 'connect' : 'disconnect', p);
+    knownError = '';
+  } catch (error) {
+    notice(error.message);
+  } finally {
+    busy = false;
+    refresh();
+  }
+};
+modes();
+adjust(1);
+$('save').disabled = $('profiles').disabled = true;
+refresh();
+if (token)
+  api('profiles')
+    .then(profiles)
+    .catch((e) => notice(e.message));
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !busy && token) refresh();
+});

@@ -1,187 +1,333 @@
+// Package aggregate distributes SOCKS5 TCP connections over independent lanes.
 package aggregate
 
 import (
+	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
 	"net"
+	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
+// Dial opens a TCP stream to address (including port). Hostnames are passed
+// through to the remote side; resolving them locally can leak browsing data.
+type Dial func(ctx context.Context, address string) (net.Conn, error)
+
+func Direct(ctx context.Context, address string) (net.Conn, error) {
+	return (&net.Dialer{}).DialContext(ctx, "tcp", address)
+}
+
+type Stats struct {
+	Active  int64 `json:"active"`
+	Down    int64 `json:"down"`
+	Up      int64 `json:"up"`
+	Running bool  `json:"running"`
+}
+
 type Server struct {
-	Sessions []string
-	next     atomic.Uint64
+	Sessions         []string // legacy CLI
+	Lanes            []Dial
+	next             atomic.Uint64
+	active, down, up atomic.Int64
+}
+
+func (s *Server) Stats() Stats {
+	return Stats{Active: s.active.Load(), Down: s.down.Load(), Up: s.up.Load()}
 }
 
 func (s *Server) Serve(ln net.Listener) error {
+	return s.ServeContext(context.Background(), ln)
+}
+
+// ServeContext owns ln and returns after all accepted sockets have closed.
+func (s *Server) ServeContext(ctx context.Context, ln net.Listener) error {
+	return s.serve(ctx, ln, "")
+}
+
+// Forward serves an internal fixed-destination bridge for a local engine.
+func Forward(ctx context.Context, ln net.Listener, dial Dial, target string) error {
+	s := Server{Lanes: []Dial{dial}}
+	return s.serve(ctx, ln, target)
+}
+
+func (s *Server) serve(ctx context.Context, ln net.Listener, target string) error {
+	defer ln.Close()
+	lanes := s.Lanes
+	if len(lanes) == 0 {
+		for _, addr := range s.Sessions {
+			lanes = append(lanes, SOCKS(Direct, addr, "", ""))
+		}
+	}
+	if len(lanes) == 0 {
+		return errors.New("no sessions configured")
+	}
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { ln.Close() })
+	defer stop()
+	// Bound simultaneous handshakes and streams (including stalled clients).
+	slots := make(chan struct{}, 512)
 	for {
 		c, err := ln.Accept()
 		if err != nil {
 			return err
 		}
-		go s.handle(c)
-	}
-}
-func (s *Server) handle(client net.Conn) {
-	defer client.Close()
-	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
-	var h [2]byte
-	if _, err := io.ReadFull(client, h[:]); err != nil || h[0] != 5 {
-		return
-	}
-	methods := make([]byte, int(h[1]))
-	if _, err := io.ReadFull(client, methods); err != nil {
-		return
-	}
-	noAuth := false
-	for _, method := range methods {
-		if method == 0 {
-			noAuth = true
+		select {
+		case slots <- struct{}{}:
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { <-slots }()
+				s.handle(ctx, c, lanes, target)
+			}()
+		default:
+			c.Close()
 		}
 	}
-	if !noAuth {
-		_, _ = client.Write([]byte{5, 0xff})
-		return
+}
+
+func (s *Server) handle(ctx context.Context, c net.Conn, lanes []Dial, target string) {
+	defer c.Close()
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	defer stop()
+	addr := target
+	if target == "" {
+		c.SetDeadline(time.Now().Add(12 * time.Second))
+		var err error
+		addr, err = request(c)
+		if err != nil {
+			return
+		}
 	}
-	if _, err := client.Write([]byte{5, 0}); err != nil {
-		return
-	}
-	var req [4]byte
-	if _, err := io.ReadFull(client, req[:]); err != nil || req[0] != 5 || req[1] != 1 {
-		return
-	}
-	host, err := readAddr(client, req[3])
-	if err != nil {
-		return
-	}
-	var portBytes [2]byte
-	if _, err = io.ReadFull(client, portBytes[:]); err != nil {
-		return
-	}
-	port := binary.BigEndian.Uint16(portBytes[:])
-	if len(s.Sessions) == 0 {
-		_, _ = client.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0})
-		return
-	}
+	// Increment once per application stream, even when other goroutines
+	// are failing over concurrently; never retry after forwarding bytes.
+	start := int((s.next.Add(1) - 1) % uint64(len(lanes)))
+	overall, finish := context.WithTimeout(ctx, 30*time.Second)
 	var upstream net.Conn
-	for range s.Sessions {
-		i := int((s.next.Add(1) - 1) % uint64(len(s.Sessions)))
-		upstream, err = net.DialTimeout("tcp", s.Sessions[i], 4*time.Second)
+	for i := range lanes {
+		if overall.Err() != nil {
+			break
+		}
+		attempt, cancel := context.WithTimeout(overall, 15*time.Second)
+		conn, err := lanes[(start+i)%len(lanes)](attempt, addr)
+		cancel()
 		if err == nil {
+			upstream = conn
 			break
 		}
 	}
-	if err != nil || upstream == nil {
-		_, _ = client.Write([]byte{5, 5, 0, 1, 0, 0, 0, 0, 0, 0})
+	finish()
+	c.SetDeadline(time.Time{})
+	if upstream == nil {
+		if target == "" {
+			reply(c, 5)
+		}
 		return
 	}
 	defer upstream.Close()
-	_ = upstream.SetDeadline(time.Now().Add(10 * time.Second))
-	if err = upstreamHandshake(upstream, host, port); err != nil {
-		_, _ = client.Write([]byte{5, 5, 0, 1, 0, 0, 0, 0, 0, 0})
+	drop := context.AfterFunc(ctx, func() { upstream.Close() })
+	defer drop()
+	if target == "" && reply(c, 0) != nil {
 		return
 	}
-	_, _ = client.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
-	_ = client.SetDeadline(time.Time{})
-	_ = upstream.SetDeadline(time.Time{})
-	bridge(client, upstream)
+	s.active.Add(1)
+	defer s.active.Add(-1)
+	// Allow response data after a client sends a TCP half-close. Cancel
+	// both directions immediately if either copy fails or the run stops.
+	done := make(chan struct{})
+	go func() {
+		relay(upstream, c, &s.up)
+		close(done)
+	}()
+	relay(c, upstream, &s.down)
+	<-done
 }
-func upstreamHandshake(c net.Conn, host string, port uint16) error {
-	if _, err := c.Write([]byte{5, 1, 0}); err != nil {
-		return err
+
+type counter struct {
+	dst io.Writer
+	n   *atomic.Int64
+}
+
+func (w counter) Write(b []byte) (int, error) {
+	n, err := w.dst.Write(b)
+	w.n.Add(int64(n))
+	return n, err
+}
+func relay(dst, src net.Conn, n *atomic.Int64) {
+	_, err := io.Copy(counter{dst, n}, src)
+	if cw, ok := dst.(interface{ CloseWrite() error }); ok && err == nil && cw.CloseWrite() == nil {
+		return
 	}
-	var r [2]byte
-	if _, err := io.ReadFull(c, r[:]); err != nil {
-		return err
-	}
-	if r[1] != 0 {
-		return errors.New("upstream SOCKS authentication required")
-	}
-	var b []byte
-	ip := net.ParseIP(host)
-	if ip4 := ip.To4(); ip4 != nil {
-		b = append([]byte{5, 1, 0, 1}, ip4...)
-	} else if ip6 := ip.To16(); ip6 != nil {
-		b = append([]byte{5, 1, 0, 4}, ip6...)
-	} else {
-		if len(host) > 255 {
-			return errors.New("hostname too long")
-		}
-		b = append([]byte{5, 1, 0, 3, byte(len(host))}, host...)
-	}
-	b = append(b, byte(port>>8), byte(port))
-	if _, err := c.Write(b); err != nil {
-		return err
-	}
-	var rep [4]byte
-	if _, err := io.ReadFull(c, rep[:]); err != nil {
-		return err
-	}
-	if rep[1] != 0 {
-		return errors.New("upstream connect failed")
-	}
-	if err := discardAddr(c, rep[3]); err != nil {
-		return err
-	}
-	var p [2]byte
-	_, err := io.ReadFull(c, p[:])
+	dst.Close()
+	src.Close()
+}
+
+func reply(c net.Conn, code byte) error {
+	_, err := c.Write([]byte{5, code, 0, 1, 0, 0, 0, 0, 0, 0})
 	return err
 }
-func readAddr(r io.Reader, t byte) (string, error) {
+
+var invalid = errors.New("invalid SOCKS5 exchange")
+
+func request(c net.Conn) (string, error) {
+	var h [4]byte
+	if _, err := io.ReadFull(c, h[:2]); err != nil || h[0] != 5 {
+		return "", invalid
+	}
+	methods := make([]byte, h[1])
+	if _, err := io.ReadFull(c, methods); err != nil {
+		return "", err
+	}
+	if !bytes.Contains(methods, []byte{0}) {
+		c.Write([]byte{5, 255})
+		return "", invalid
+	}
+	if _, err := c.Write([]byte{5, 0}); err != nil {
+		return "", err
+	}
+	if _, err := io.ReadFull(c, h[:]); err != nil || h[0] != 5 || h[2] != 0 {
+		return "", invalid
+	}
+	if h[1] != 1 {
+		reply(c, 7)
+		return "", invalid
+	}
+	host, err := address(c, h[3])
+	if err != nil {
+		reply(c, 8)
+		return "", err
+	}
+	if _, err := io.ReadFull(c, h[:2]); err != nil {
+		return "", err
+	}
+	port := binary.BigEndian.Uint16(h[:])
+	if port == 0 || host == "" || strings.ContainsAny(host, "\r\n\x00") {
+		reply(c, 8)
+		return "", invalid
+	}
+	return net.JoinHostPort(host, strconv.Itoa(int(port))), nil
+}
+func address(r io.Reader, t byte) (string, error) {
+	n := 0
 	switch t {
 	case 1:
-		b := make([]byte, 4)
-		_, e := io.ReadFull(r, b)
-		return net.IP(b).String(), e
+		n = net.IPv4len
 	case 4:
-		b := make([]byte, 16)
-		_, e := io.ReadFull(r, b)
-		return net.IP(b).String(), e
+		n = net.IPv6len
 	case 3:
-		var n [1]byte
-		if _, e := io.ReadFull(r, n[:]); e != nil {
-			return "", e
+		var l [1]byte
+		if _, err := io.ReadFull(r, l[:]); err != nil {
+			return "", err
 		}
-		b := make([]byte, int(n[0]))
-		_, e := io.ReadFull(r, b)
-		return string(b), e
+		n = int(l[0])
 	default:
-		return "", errors.New("unsupported address type")
+		return "", invalid
+	}
+	b := make([]byte, n)
+	if _, err := io.ReadFull(r, b); err != nil {
+		return "", err
+	}
+	if t == 3 {
+		return string(b), nil
+	}
+	return net.IP(b).String(), nil
+}
+
+// Negotiate handles the SOCKS5 greeting, including optional RFC 1929 auth.
+// Never transmit credentials when not configured or accept a weaker method.
+func Negotiate(c net.Conn, user, pass string) error {
+	method := byte(0)
+	if user != "" {
+		if len(user) > 255 || len(pass) == 0 || len(pass) > 255 {
+			return invalid
+		}
+		method = 2
+	}
+	if _, err := c.Write([]byte{5, 1, method}); err != nil {
+		return err
+	}
+	var resp [2]byte
+	if _, err := io.ReadFull(c, resp[:]); err != nil {
+		return err
+	}
+	if resp != [2]byte{5, method} {
+		return errors.New("SOCKS5 method refused")
+	}
+	if method == 2 {
+		b := append([]byte{1, byte(len(user))}, user...)
+		b = append(b, byte(len(pass)))
+		b = append(b, pass...)
+		if _, err := c.Write(b); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(c, resp[:]); err != nil {
+			return err
+		}
+		if resp != [2]byte{1, 0} {
+			return errors.New("SOCKS5 login refused")
+		}
+	}
+	return nil
+}
+
+func SOCKS(base Dial, endpoint, user, pass string) Dial {
+	return func(ctx context.Context, addr string) (net.Conn, error) {
+		c, err := base(ctx, endpoint)
+		if err != nil {
+			return nil, err
+		}
+		stop := context.AfterFunc(ctx, func() { c.Close() })
+		defer stop()
+		if err = Negotiate(c, user, pass); err == nil {
+			err = connect(c, addr)
+		}
+		if err != nil {
+			c.Close()
+			return nil, err
+		}
+		return c, nil
 	}
 }
-func discardAddr(r io.Reader, t byte) error {
-	switch t {
-	case 1:
-		return discard(r, 4)
-	case 4:
-		return discard(r, 16)
-	case 3:
-		var n [1]byte
-		if _, e := io.ReadFull(r, n[:]); e != nil {
-			return e
-		}
-		return discard(r, int(n[0]))
-	default:
-		return errors.New("unsupported address type")
+func connect(c net.Conn, addr string) error {
+	host, p, err := net.SplitHostPort(addr)
+	if err != nil {
+		return invalid
 	}
-}
-func discard(r io.Reader, n int) error { _, e := io.CopyN(io.Discard, r, int64(n)); return e }
-func bridge(a, b net.Conn) {
-	done := make(chan struct{}, 2)
-	go func() {
-		_, _ = io.Copy(b, a)
-		if x, ok := b.(*net.TCPConn); ok {
-			_ = x.CloseWrite()
-		}
-		done <- struct{}{}
-	}()
-	go func() {
-		_, _ = io.Copy(a, b)
-		if x, ok := a.(*net.TCPConn); ok {
-			_ = x.CloseWrite()
-		}
-		done <- struct{}{}
-	}()
-	<-done
+	port, err := strconv.Atoi(p)
+	if err != nil || port < 1 || port > 65535 || len(host) == 0 || len(host) > 255 {
+		return invalid
+	}
+	req := []byte{5, 1, 0}
+	ip := net.ParseIP(host)
+	if v4 := ip.To4(); v4 != nil {
+		req = append(append(req, 1), v4...)
+	} else if ip != nil {
+		req = append(append(req, 4), ip.To16()...)
+	} else {
+		req = append(append(req, 3, byte(len(host))), host...)
+	}
+	req = binary.BigEndian.AppendUint16(req, uint16(port))
+	if _, err = c.Write(req); err != nil {
+		return err
+	}
+	var h [4]byte
+	if _, err = io.ReadFull(c, h[:]); err != nil {
+		return err
+	}
+	if h[0] != 5 || h[1] != 0 || h[2] != 0 {
+		return invalid
+	}
+	if _, err = address(c, h[3]); err != nil {
+		return err
+	}
+	_, err = io.ReadFull(c, h[:2])
+	return err
 }

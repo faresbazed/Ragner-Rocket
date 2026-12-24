@@ -1,0 +1,279 @@
+package engine
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/faresbazed/Ragner-Rocket/internal/aggregate"
+	"github.com/gorilla/websocket"
+	"golang.org/x/crypto/ssh"
+)
+
+func secure(ctx context.Context, c net.Conn, name string) (net.Conn, error) {
+	t := tls.Client(c, &tls.Config{ServerName: name, MinVersion: tls.VersionTLS12})
+	if err := t.HandshakeContext(ctx); err != nil {
+		c.Close()
+		return nil, errors.New("TLS handshake failed; check the server name and certificate")
+	}
+	return t, nil
+}
+
+func withProxy(base aggregate.Dial, u *url.URL) aggregate.Dial {
+	if u == nil {
+		return base
+	}
+	user, pass := "", ""
+	if u.User != nil {
+		user = u.User.Username()
+		pass, _ = u.User.Password()
+	}
+	if u.Scheme == "socks5" {
+		return aggregate.SOCKS(base, u.Host, user, pass)
+	}
+	return func(ctx context.Context, target string) (net.Conn, error) {
+		if !validEndpoint(target) {
+			return nil, errors.New("invalid HTTP proxy destination")
+		}
+		c, err := base(ctx, u.Host)
+		if err != nil {
+			return nil, err
+		}
+		if u.Scheme == "https" {
+			c, err = secure(ctx, c, u.Hostname())
+			if err != nil {
+				return nil, err
+			}
+		}
+		stop := context.AfterFunc(ctx, func() { c.Close() })
+		defer stop()
+		req := &http.Request{Method: "CONNECT", URL: &url.URL{Opaque: target}, Host: target, Header: make(http.Header)}
+		if user != "" {
+			req.SetBasicAuth(user, pass)
+			req.Header.Set("Proxy-Authorization", req.Header.Get("Authorization"))
+			req.Header.Del("Authorization")
+		}
+		return upgrade(c, req, 200)
+	}
+}
+
+type buffered struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *buffered) Read(b []byte) (int, error) { return c.r.Read(b) }
+func (c *buffered) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.Close()
+}
+func upgrade(c net.Conn, req *http.Request, status int) (net.Conn, error) {
+	if err := req.Write(c); err != nil {
+		c.Close()
+		return nil, errors.New("could not send HTTP handshake")
+	}
+	lim := &io.LimitedReader{R: c, N: 32768}
+	reader := bufio.NewReader(lim)
+	resp, err := http.ReadResponse(reader, req)
+	if err != nil || resp.StatusCode != status {
+		c.Close()
+		return nil, fmt.Errorf("HTTP handshake failed (expected status %d)", status)
+	}
+	lim.N = 1 << 62
+	return &buffered{c, reader}, nil
+}
+
+// Allow one HTTP Upgrade request for the configured destination. Hosts,
+// methods, framing and hop-by-hop headers are managed by the transport.
+func payload(template, host string, port int, path string) (string, http.Header, error) {
+	invalid := errors.New("use a single GET /path HTTP/1.1 upgrade or headers for the configured host")
+	if len(template) > 16384 {
+		return "", nil, invalid
+	}
+	text := strings.NewReplacer("[host]", host, "[port]", strconv.Itoa(port), "[crlf]", "\n", "\r\n", "\n", `\r\n`, "\n").Replace(template)
+	lines := strings.Split(strings.TrimSpace(text), "\n")
+	if strings.HasPrefix(lines[0], "GET ") {
+		fields := strings.Fields(lines[0])
+		if len(fields) != 3 || fields[2] != "HTTP/1.1" {
+			return "", nil, invalid
+		}
+		path = fields[1]
+		lines = lines[1:]
+	}
+	if _, err := url.ParseRequestURI(path); err != nil || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
+		return "", nil, invalid
+	}
+	h := make(http.Header)
+	for _, line := range lines {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok || k == "" || strings.ContainsAny(v, "\x00\r\n") {
+			return "", nil, invalid
+		}
+		for _, c := range k {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+				return "", nil, invalid
+			}
+		}
+		k = http.CanonicalHeaderKey(k)
+		v = strings.TrimSpace(v)
+		switch k {
+		case "Host":
+			if !strings.EqualFold(v, host) && !strings.EqualFold(v, net.JoinHostPort(host, strconv.Itoa(port))) {
+				return "", nil, invalid
+			}
+		case "Connection":
+			if !strings.EqualFold(v, "Upgrade") {
+				return "", nil, invalid
+			}
+		case "Upgrade":
+			if !strings.EqualFold(v, "websocket") {
+				return "", nil, invalid
+			}
+		case "Content-Length", "Transfer-Encoding", "Proxy-Authorization", "Trailer", "Expect", "Proxy-Connection":
+			return "", nil, invalid
+		default:
+			if strings.HasPrefix(strings.ToLower(k), "sec-websocket-") {
+				return "", nil, invalid
+			}
+			h.Set(k, v)
+		}
+	}
+	return path, h, nil
+}
+
+type wsStream struct {
+	net.Conn
+	ws     *websocket.Conn
+	reader io.Reader
+}
+
+func (c *wsStream) Read(p []byte) (int, error) {
+	for {
+		if c.reader == nil {
+			t, r, err := c.ws.NextReader()
+			if err != nil {
+				return 0, err
+			}
+			if t != websocket.BinaryMessage {
+				return 0, errors.New("expected a binary WebSocket frame")
+			}
+			c.reader = r
+		}
+		n, e := c.reader.Read(p)
+		if e != io.EOF {
+			return n, e
+		}
+		c.reader = nil
+		if n != 0 {
+			return n, nil
+		}
+	}
+}
+func (c *wsStream) Write(p []byte) (int, error) {
+	if err := c.ws.WriteMessage(websocket.BinaryMessage, p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func sshPayload(p Profile) (string, http.Header, error) {
+	path := "/ragnar-sshws"
+	if p.Mode == "ws" {
+		path += "f"
+	}
+	if p.Payload == "" {
+		return path, nil, nil
+	}
+	return payload(p.Payload, p.Host, p.SSHPort, path)
+}
+
+func handshake(ctx context.Context, q plan, c net.Conn) (net.Conn, error) {
+	if q.dns {
+		return c, nil
+	}
+	if q.Mode == "tls" || q.Mode == "ws" && q.SSHPort != 80 {
+		name := q.SNI
+		if name == "" {
+			name = q.Host
+		}
+		t, e := secure(ctx, c, name)
+		if e != nil {
+			return nil, e
+		}
+		c = t
+	}
+	if q.Payload == "" && q.Mode != "ws" {
+		return c, nil
+	}
+	path, h, e := sshPayload(q.Profile)
+	if e != nil {
+		return nil, e
+	}
+	u, _ := url.ParseRequestURI(path)
+	// Ragnar's /ragnar-sshws path carries raw SSH after HTTP 101. Its
+	// /ragnar-sshwsf variant carries SSH inside binary WebSocket frames.
+	framed := strings.HasPrefix(u.Path, "/ragnar-sshwsf") || (q.Mode == "ws" && !strings.HasPrefix(u.Path, "/ragnar-sshws"))
+	if !framed {
+		h.Set("Connection", "Upgrade")
+		h.Set("Upgrade", "websocket")
+		return upgrade(c, &http.Request{Method: "GET", Host: q.Host, URL: u, Header: h}, 101)
+	}
+	d := websocket.Dialer{NetDialContext: func(context.Context, string, string) (net.Conn, error) { return c, nil }, HandshakeTimeout: 15 * time.Second}
+	u.Scheme = "ws"
+	u.Host = net.JoinHostPort(q.Host, strconv.Itoa(q.SSHPort))
+	ws, _, e := d.DialContext(ctx, u.String(), h)
+	if e != nil {
+		return nil, errors.New("WebSocket upgrade failed")
+	}
+	ws.SetReadLimit(2 << 20)
+	return &wsStream{Conn: c, ws: ws}, nil
+}
+func (r *Run) openSSH(ctx context.Context, q plan, endpoint string, dial aggregate.Dial) (aggregate.Dial, error) {
+	raw, err := dial(ctx, endpoint)
+	if err != nil {
+		return nil, errors.New("cannot reach the SSH server or proxy")
+	}
+	stop := context.AfterFunc(ctx, func() { raw.Close() })
+	defer stop()
+	c, err := handshake(ctx, q, raw)
+	if err != nil {
+		raw.Close()
+		return nil, err
+	}
+	var mismatch error
+	fp := q.Fingerprint
+	cfg := ssh.ClientConfig{
+		User:              q.Username,
+		Auth:              []ssh.AuthMethod{ssh.Password(q.Password)},
+		HostKeyAlgorithms: []string{ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521, ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256},
+		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
+			if ssh.FingerprintSHA256(key) != fp {
+				mismatch = fmt.Errorf("SSH server key mismatch; verify the %s host fingerprint with your server administrator", key.Type())
+				return mismatch
+			}
+			return nil
+		}}
+	conn, chans, reqs, err := ssh.NewClientConn(c, endpoint, &cfg)
+	if err != nil {
+		raw.Close()
+		if mismatch != nil {
+			return nil, mismatch
+		}
+		return nil, errors.New("SSH handshake or login failed; check tunnel settings and account")
+	}
+	client := ssh.NewClient(conn, chans, reqs)
+	r.watch(func() { <-r.ctx.Done(); raw.Close(); client.Close() })
+	r.watch(func() { client.Wait() })
+	return func(ctx context.Context, addr string) (net.Conn, error) { return client.DialContext(ctx, "tcp", addr) }, nil
+}

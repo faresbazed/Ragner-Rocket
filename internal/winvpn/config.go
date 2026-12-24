@@ -1,0 +1,111 @@
+// Package winvpn routes Windows TCP traffic and DNS to Ragnar-Rocket's local SOCKS listener.
+package winvpn
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/url"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+// Only engine bootstrap names use direct resolution. Windows' DNS Client
+// service may issue these requests on behalf of another process, so a
+// process rule by itself cannot prevent a DNS -> SOCKS -> DNS loop.
+func hostname(endpoint string) string {
+	endpoint = strings.TrimSpace(endpoint)
+	if strings.HasPrefix(endpoint, "vmess://") {
+		encoded, _, _ := strings.Cut(strings.TrimPrefix(endpoint, "vmess://"), "#")
+		encoded = strings.TrimRight(encoded, "=")
+		endpoint = ""
+		var vmess struct {
+			Address string `json:"add"`
+		}
+		for _, enc := range []*base64.Encoding{base64.RawStdEncoding, base64.RawURLEncoding} {
+			data, err := enc.DecodeString(encoded)
+			if err == nil && json.Unmarshal(data, &vmess) == nil {
+				endpoint = vmess.Address
+				break
+			}
+		}
+	}
+	if strings.Contains(endpoint, "://") {
+		u, err := url.Parse(endpoint)
+		if err != nil {
+			return ""
+		}
+		endpoint = u.Hostname()
+	} else if name, _, err := net.SplitHostPort(endpoint); err == nil {
+		endpoint = name
+	}
+	endpoint = strings.ToLower(strings.TrimSuffix(strings.Trim(endpoint, "[]"), "."))
+	if net.ParseIP(endpoint) != nil || strings.ContainsAny(endpoint, "/\\@?#: \t\r\n") {
+		return ""
+	}
+	return endpoint
+}
+
+type object = map[string]any
+
+func settings(executable, dir string, socksPort int, mode, resolver string, upstream ...string) ([]byte, error) {
+	if socksPort < 1 || socksPort > 65535 {
+		return nil, errors.New("invalid local proxy port")
+	}
+	// A foreign SOCKS process needs its own routing exclusions. We do not know
+	// which executable it is, so keep this mode local instead of looping it.
+	if mode == "local" {
+		return nil, errors.New("select Local proxy for externally managed SOCKS endpoints")
+	}
+	programs := []string{executable}
+	if strings.Contains(mode, "xray") {
+		programs = append(programs, filepath.Join(dir, "xray.exe"))
+	}
+	// With either DNS transport the SSH or SOCKS server resolves the
+	// inner proxy and Xray names. Only the resolver is a local dependency.
+	if strings.HasPrefix(mode, "slowdns") {
+		programs = append(programs, filepath.Join(dir, "dnstt-client.exe"))
+		upstream = []string{resolver}
+	}
+	if strings.HasPrefix(mode, "slipstream") {
+		programs = append(programs, filepath.Join(dir, "slipstream-client.exe"))
+		upstream = []string{resolver}
+	}
+	// Windows image names can differ in case from the launch path. Anchor and
+	// quote every component so an unrelated copy of an engine stays in the VPN.
+	for i, path := range programs {
+		programs[i] = "(?i)^" + regexp.QuoteMeta(path) + "$"
+	}
+	// The direct rule must precede DNS interception: a transport can itself
+	// send tunnel packets to a recursive resolver on UDP port 53.
+	rules := []object{
+		{"process_path_regex": programs, "action": "route", "outbound": "transport"},
+		{"port": 53, "action": "hijack-dns"},
+		{"network": "udp", "action": "reject"},
+	}
+	doh := object{"type": "https", "tag": "tunneled", "server": "1.1.1.1", "tls": object{"enabled": true, "server_name": "cloudflare-dns.com"}, "detour": "rocket"}
+	servers := []object{doh}
+	dns := object{"final": "tunneled"}
+	var domains []string
+	for _, s := range upstream {
+		if name := hostname(s); name != "" {
+			domains = append(domains, name)
+		}
+	}
+	if len(domains) > 0 {
+		// HTTPS servers use a direct dialer by default. A detour to an empty
+		// direct outbound passes 'check' but sing-box rejects it at startup.
+		servers = append(servers, object{"type": "https", "tag": "bootstrap", "server": "1.1.1.1", "tls": object{"enabled": true, "server_name": "cloudflare-dns.com"}})
+		dns["rules"] = []object{{"domain": domains, "action": "route", "server": "bootstrap"}}
+	}
+	dns["servers"] = servers
+	return json.Marshal(object{
+		"log":       object{"level": "info", "timestamp": false},
+		"dns":       dns,
+		"inbounds":  []object{{"type": "tun", "interface_name": "Ragnar-Rocket", "address": []string{"172.29.233.1/30", "fdfe:7261:676e:6172::1/126"}, "mtu": 1400, "stack": "gvisor", "auto_route": true, "strict_route": true}},
+		"outbounds": []object{{"tag": "rocket", "type": "socks", "server": "127.0.0.1", "server_port": socksPort, "version": "5", "network": "tcp"}, {"tag": "transport", "type": "direct"}},
+		"route":     object{"auto_detect_interface": true, "find_process": true, "default_domain_resolver": "tunneled", "rules": rules, "final": "rocket"},
+	})
+}

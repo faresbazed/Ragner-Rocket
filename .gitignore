@@ -1,0 +1,6 @@
+*.exe
+*.syso
+/internal/desktop/bundle/
+/dist/
+/ragnar-rocket.json
+__pycache__/

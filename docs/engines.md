@@ -1,0 +1,22 @@
+# Windows networking components
+
+Ragnar-Rocket invokes these unmodified Windows x64 programs in separate processes. The release package includes each program's license and this list of corresponding source code and build instructions in the same folder as the programs.
+
+| Component | Source and build files | License |
+| --- | --- | --- |
+| Xray-core v26.12.22 | https://github.com/XTLS/Xray-core/tree/v26.12.22 | Mozilla Public License 2.0 |
+| DNSTT client v1.20260501.0 | https://github.com/net2share/dnstt/tree/v1.20260501.0 | CC0 1.0 |
+| Slipstream client v0.1.1 | https://github.com/Mygod/slipstream-rust/tree/v0.1.1 (including its pinned picoquic submodule) | Apache 2.0 |
+| sing-box v1.12.14 | https://github.com/SagerNet/sing-box/tree/v1.12.14 | GPL v3 or later; see LICENSE-sing-box.txt and GPL-3.0.txt |
+
+The pinned Windows sing-box already embeds the Wintun x64 library and its driver (see the [Wintun distribution and license](https://www.wintun.net/builds/wintun-0.14.1.zip)). The bundle includes LICENSE-Wintun.txt; no separate DLL download is needed at runtime.
+
+The corresponding sing-box source archive is at https://github.com/SagerNet/sing-box/archive/refs/tags/v1.12.14.tar.gz. The source tree's go.mod and go.sum identify third-party Go dependencies and the release build settings are in the repository. Build the bundled edition from the project root by running python3 scripts/engines.py before compiling the app. The script checks each input, including cached copies, against a pinned SHA-256 and packages only the listed files. To keep the verified downloads, pass --cache followed by a directory outside the source tree.
+
+## Windows VPN mode
+
+Use Run as administrator to create the temporary Wintun adapter. Choose Local proxy if you cannot run elevated. VPN mode forwards TCP, intercepts DNS on port 53, and sends normal lookups to Cloudflare DNS over HTTPS through the local tunnel. The tunnel programs themselves use the primary network interface, including DNS transport packets to the configured resolver. The first hop's hostname may be resolved directly over HTTPS. For SlowDNS and Slipstream, this exception is limited to the configured resolver; unrelated application lookups use the proxy. Other UDP, including QUIC, is rejected by the adapter. Applications must support TCP. This is not a kill switch: routes revert when the adapter stops. Local applications can use the SOCKS port directly without VPN mode.
+
+If Slipstream cannot start because VCRUNTIME140.dll is missing, install the Microsoft Visual C++ x64 Redistributable: https://aka.ms/vs/17/release/vc_redist.x64.exe.
+
+Validate the adapter configuration and test sing-box startup without the TUN inbound or any changes to routes by setting RAGNAR_SINGBOX_CHECK to the path of the native sing-box 1.12.14 executable and running go test -count=1 ./internal/winvpn.
