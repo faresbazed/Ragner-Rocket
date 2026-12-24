@@ -153,6 +153,16 @@ func parseLink(link string) (peer, error) {
 			return peer{}, badLink
 		}
 		p.settings = dict{"password": user}
+	case "anytls":
+		if hasPass || user == "" {
+			return peer{}, badLink
+		}
+		p.settings = dict{"password": user}
+		if p.network == "" || p.network == "tcp" {
+			p.network = "tcp"
+		} else {
+			return peer{}, errors.New("an AnyTLS link carries its own transport; remove the transport type")
+		}
 	case "ss":
 		method, password, err := shadowsocksCredentials(user)
 		if err != nil {
@@ -585,6 +595,12 @@ func manualPeer(p Profile) (peer, error) {
 		}
 		q.protocol = "shadowsocks"
 		q.settings = dict{"method": method, "password": password}
+	case "anytls":
+		if credential == "" {
+			return peer{}, errors.New("enter the AnyTLS password")
+		}
+		q.settings = dict{"password": credential}
+		q.network = "tcp"
 	case "socks", "http":
 		q.settings = dict{}
 		if user, pass, ok := strings.Cut(credential, ":"); ok && user != "" && pass != "" {
@@ -643,7 +659,7 @@ func credential(p peer) string {
 	switch p.protocol {
 	case "vless", "vmess":
 		return text(p.settings["id"])
-	case "trojan":
+	case "trojan", "anytls":
 		return text(p.settings["password"])
 	case "shadowsocks":
 		return text(p.settings["method"]) + ":" + text(p.settings["password"])

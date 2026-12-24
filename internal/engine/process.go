@@ -107,6 +107,8 @@ func (r *laneRun) launch(ctx context.Context, name string, build buildCommand, i
 	if r.stderr == nil {
 		r.stderr = &ring{}
 	}
+	// Xray logs to stdout, so both streams are kept for the error message.
+	cmd.Stdout = r.stderr
 	cmd.Stderr = r.stderr
 	hideWindow(cmd)
 	ln.Close()

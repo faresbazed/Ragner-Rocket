@@ -152,7 +152,7 @@ func (q plan) allowsUDP() bool {
 			return false
 		case "socks", "shadowsocks":
 			return q.proxy == nil && q.peer.settings["plugin"] == nil
-		case "vless", "vmess", "trojan":
+		case "vless", "vmess", "trojan", "anytls":
 			return true
 		}
 	}
@@ -267,6 +267,9 @@ func prepare(p Profile) (plan, error) {
 		peer, e := p.peerFor()
 		if e != nil {
 			return q, e
+		}
+		if peer.protocol == "anytls" {
+			return q, errors.New("AnyTLS is served by sing-box, which this build does not include; use one of the VLESS, VMess, Trojan or Shadowsocks links instead")
 		}
 		if p.Payload != "" && peer.network != "ws" && peer.network != "xhttp" && peer.network != "splithttp" {
 			return q, errors.New("Xray HTTP headers require a WebSocket or XHTTP link")
