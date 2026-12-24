@@ -61,7 +61,8 @@ public final class RocketService extends VpnService {
             .put("mode", p.optString("mode")).put("port", p.optInt("port"))
             .put("sessions", p.optInt("sessions")).put("vpn", p.optBoolean("vpn"))
             .put("seconds", online ? (SystemClock.elapsedRealtime() - c.started) / 1000 : 0)
-            .put("version", version).put("error", problem).put("stats", stats);
+            .put("version", version).put("error", problem).put("stats", stats)
+            .put("active", c == null ? "" : p.optString("id"));
     }
 
     static synchronized JSONObject current() { return active == null ? null : active.profile; }

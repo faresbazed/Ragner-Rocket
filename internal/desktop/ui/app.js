@@ -170,6 +170,93 @@ const networkLabels = {
   httpupgrade: 'HTTPUpgrade',
   kcp: 'mKCP',
 };
+// importLink reads a share link into the editable fields. It runs on the page
+// rather than through the app so Windows and Android import identically.
+function importLink(text) {
+  const link = String(text || '').trim();
+  if (!link) throw Error('Copy a share link first, then press Fill from link.');
+  if (/^vmess:\/\//i.test(link)) {
+    let v;
+    try {
+      v = JSON.parse(atob(link.slice(8).split('#')[0].replace(/-/g, '+').replace(/_/g, '/')));
+    } catch {
+      throw Error('That VMess link is not readable.');
+    }
+    const network = (v.net || 'tcp').toLowerCase();
+    return {
+      proto: 'vmess',
+      serverHost: v.add || '',
+      serverPort: Number(v.port) || 443,
+      uuid: v.id || '',
+      network,
+      path: v.path || '/',
+      hostHeader: v.host || '',
+      sni: v.sni || '',
+      security: (v.tls || 'none').toLowerCase(),
+      alpn: v.alpn || '',
+      fp: v.fp || '',
+      flow: '',
+      encryption: '',
+      serviceName: network === 'grpc' ? v.path || '' : '',
+      pbk: '',
+      sid: '',
+      spx: '',
+      allowInsecure: false,
+    };
+  }
+  let url;
+  try {
+    url = new URL(link);
+  } catch {
+    throw Error('That does not look like a share link.');
+  }
+  const scheme = url.protocol.replace(':', '').toLowerCase();
+  if (!['vless', 'trojan', 'ss', 'socks', 'http'].includes(scheme)) {
+    throw Error('Use a vless, vmess, trojan, ss, socks or http link.');
+  }
+  const q = url.searchParams;
+  let path = q.get('path') || '/';
+  if (/^%2f/i.test(path)) {
+    try {
+      path = decodeURIComponent(path);
+    } catch {
+      path = '/';
+    }
+  }
+  const security = (q.get('security') || (scheme === 'trojan' ? 'tls' : 'none')).toLowerCase();
+  let uuid = url.username ? decodeURIComponent(url.username) : '';
+  if (scheme === 'ss') {
+    try {
+      uuid = atob(uuid.replace(/-/g, '+').replace(/_/g, '/'));
+    } catch {
+      uuid = url.username ? decodeURIComponent(url.username) : '';
+    }
+  }
+  const insecure = q.has('allowInsecure')
+    ? q.get('allowInsecure') === '' || /^(1|true|yes|on)$/i.test(q.get('allowInsecure'))
+    : q.has('insecure');
+  return {
+    proto: scheme,
+    serverHost: url.hostname,
+    serverPort: Number(url.port) || (security === 'tls' ? 443 : 80),
+    uuid,
+    network: (q.get('type') || 'tcp').toLowerCase(),
+    path,
+    hostHeader: q.get('host') || url.hostname,
+    sni: q.get('sni') || '',
+    security,
+    alpn: q.get('alpn') || '',
+    fp: q.get('fp') || '',
+    flow: q.get('flow') || '',
+    encryption: q.get('encryption') || '',
+    serviceName: q.get('serviceName') || '',
+    pbk: q.get('pbk') || '',
+    sid: q.get('sid') || '',
+    spx: q.get('spx') || '',
+    allowInsecure: insecure,
+  };
+}
+
 // describe says what a saved profile actually is, in the same shape on both
 // platforms: protocol, transport, security, and whether it can carry UDP.
 function describe(p) {
@@ -434,7 +521,7 @@ $('import').onclick = async () => {
   }
   try {
     $('link').value = text;
-    fill(await api('parse', { link: text }));
+    fill(importLink(text));
     $('manual').open = true;
     notice('Details filled in. Check them, then Connect or Save profile.', true);
   } catch (error) {
