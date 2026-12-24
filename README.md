@@ -2,7 +2,7 @@
 
 Ragnar-Rocket distributes new TCP connections and supported UDP flows across **1–32 independent sessions** on Android and Windows. Use the local SOCKS5 proxy for individual apps, or select VPN mode to route device traffic. **Only compatible direct Xray and SOCKS5 paths can carry UDP. SSH, SlowDNS and Slipstream are TCP only, even with Xray.**
 
-The session dashboard and UDP support are in the 0.4.2 source and local builds. Previous downloads: [Android v0.3.0](https://github.com/faresbazed/Ragner-Rocket/releases/tag/v0.3.0) · [Windows preview v0.2.1](https://github.com/faresbazed/Ragner-Rocket/releases/tag/v0.2.1). Sign in with a GitHub account that can access this private repository. See [Android setup and build instructions](docs/android.md). Windows adapter routing and profile encryption still need verification on a Windows PC.
+The session dashboard and UDP support are in the 0.4.3 source and local builds. Previous downloads: [Android v0.3.0](https://github.com/faresbazed/Ragner-Rocket/releases/tag/v0.3.0) · [Windows preview v0.2.1](https://github.com/faresbazed/Ragner-Rocket/releases/tag/v0.2.1). Sign in with a GitHub account that can access this private repository. See [Android setup and build instructions](docs/android.md). Windows adapter routing and profile encryption still need verification on a Windows PC.
 
 ![Ragnar-Rocket connection dashboard](docs/dashboard.png)
 
