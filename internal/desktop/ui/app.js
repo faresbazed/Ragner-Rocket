@@ -123,6 +123,89 @@ $('quit').onclick = () =>
     },
   );
 
+// linkInfo reads the parts of a share link the list needs, so a profile saved
+// as a link describes itself too.
+function linkInfo(link) {
+  const text = String(link || '').trim();
+  if (!text) return null;
+  if (/^vmess:\/\//i.test(text)) {
+    try {
+      const raw = atob(text.slice(8).split('#')[0].replace(/-/g, '+').replace(/_/g, '/'));
+      const v = JSON.parse(raw);
+      return { protocol: 'vmess', network: v.net, security: v.tls, host: v.add, port: v.port };
+    } catch {
+      return { protocol: 'vmess' };
+    }
+  }
+  try {
+    const url = new URL(text);
+    const q = url.searchParams;
+    return {
+      protocol: url.protocol.replace(':', '').toLowerCase(),
+      network: q.get('type') || '',
+      security: q.get('security') || '',
+      host: url.hostname,
+      port: url.port,
+    };
+  } catch {
+    return null;
+  }
+}
+const protocolLabels = {
+  vless: 'VLESS',
+  vmess: 'VMess',
+  trojan: 'Trojan',
+  ss: 'Shadowsocks',
+  shadowsocks: 'Shadowsocks',
+  socks: 'SOCKS5',
+  http: 'HTTP',
+  anytls: 'AnyTLS',
+};
+const networkLabels = {
+  ws: 'WebSocket',
+  tcp: 'TCP',
+  grpc: 'gRPC',
+  xhttp: 'XHTTP',
+  splithttp: 'XHTTP',
+  httpupgrade: 'HTTPUpgrade',
+  kcp: 'mKCP',
+};
+// describe says what a saved profile actually is, in the same shape on both
+// platforms: protocol, transport, security, and whether it can carry UDP.
+function describe(p) {
+  const mode = p.mode || '';
+  const link = linkInfo(p.link);
+  const parts = [];
+  let udp = false;
+  if (mode === 'xray' || mode.endsWith('-xray')) {
+    const protocol = (p.proto || (link && link.protocol) || '').toLowerCase();
+    const network = (p.network || (link && link.network) || '').toLowerCase();
+    const security = (p.security || (link && link.security) || '').toLowerCase();
+    if (mode === 'slowdns-xray') parts.push('SlowDNS');
+    if (mode === 'slipstream-xray') parts.push('Slipstream');
+    parts.push(protocolLabels[protocol] || 'Xray');
+    if (network && network !== 'tcp') parts.push(networkLabels[network] || network.toUpperCase());
+    if (security === 'tls') parts.push('TLS');
+    if (security === 'reality') parts.push('REALITY');
+    const nativeUDP = ['vless', 'vmess', 'trojan', 'anytls'].includes(protocol);
+    const plugin = /[?&]plugin=/.test(p.link || '');
+    const datagram = protocol === 'ss' || protocol === 'shadowsocks' || protocol === 'socks';
+    udp = nativeUDP || network === 'kcp' || (datagram && !p.proxy && !plugin);
+    if (p.proxy && !nativeUDP) udp = false;
+    if (mode === 'slowdns-xray' || mode === 'slipstream-xray') udp = false;
+  } else if (mode === 'local') {
+    parts.push('SOCKS5 endpoints');
+    udp = true;
+  } else {
+    if (mode === 'slowdns') parts.push('SlowDNS');
+    if (mode === 'slipstream' || mode === 'slipstream-ssh') parts.push('Slipstream');
+    parts.push('SSH');
+    if (mode === 'tls') parts.push('TLS');
+    if (mode === 'ws') parts.push('WebSocket');
+  }
+  return { text: parts.filter(Boolean).join(' / '), udp };
+}
+
 function routeName(mode) {
   if (mode.endsWith('-xray')) return names[mode];
   const kind = Object.keys(transports).find((key) => Object.prototype.hasOwnProperty.call(transports[key], mode));
@@ -459,7 +542,8 @@ function library() {
     open.className = 'openProfile';
     open.textContent = p.name;
     const details = document.createElement('small');
-    details.textContent = `${routeName(p.mode)} · ${p.vpn ? (android ? 'Android VPN' : 'Windows VPN') : 'Local proxy'}`;
+    const summary = describe(p);
+    details.textContent = `${summary.text} · ${p.vpn ? (android ? 'Android VPN' : 'Windows VPN') : 'Local proxy'}`;
     open.append(details);
     open.onclick = () => load(p);
     const del = document.createElement('button');
@@ -486,7 +570,13 @@ function library() {
     result.setAttribute('aria-label', 'First hop ping for ' + p.name);
     latency(result, null);
     rows.push([p, result]);
-    row.append(icon('bookmark'), open, result, del);
+    const badge = document.createElement('span');
+    badge.className = 'profileBadge';
+    badge.textContent = summary.udp ? 'UDP' : 'TCP';
+    badge.title = summary.udp ? 'Can carry UDP traffic' : 'TCP only';
+    row.className = 'profileRow';
+    if (info.active && p.id && p.id === info.active) row.dataset.active = 'true';
+    row.append(icon('bookmark'), open, badge, result, del);
     list.append(row);
   }
   showDialog('library', 'Profiles');
@@ -640,7 +730,10 @@ function render(s) {
   ]
     .map((n) => String(n).padStart(2, '0'))
     .join(':');
-  $('route').textContent = routeName(s.mode || $('transport').value);
+  const active = saved.find((p) => p.id && p.id === s.active);
+  $('route').textContent = active
+    ? `${active.name} · ${describe(active).text}`
+    : routeName(s.mode || $('transport').value);
   const now = performance.now();
   const speed = (key, current, previous) => online && previous
     ? Math.max(0, (1000 * (current[key] - previous[key])) / Math.max(1, now - last.time)) : 0;

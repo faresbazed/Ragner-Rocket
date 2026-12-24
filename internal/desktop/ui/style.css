@@ -1245,3 +1245,32 @@ dialog h3 {
     gap: 6px;
   }
 }
+
+/* A saved profile reads like a server list: what it is, and what it can carry. */
+.profileRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.profileRow[data-active='true'] .openProfile {
+  color: var(--text);
+}
+.profileRow[data-active='true']::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--green);
+  flex: none;
+}
+.profileBadge {
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  color: var(--sub);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 1px 7px;
+  white-space: nowrap;
+  flex: none;
+}
