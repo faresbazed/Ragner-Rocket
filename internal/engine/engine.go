@@ -237,8 +237,8 @@ func prepare(p Profile) (plan, error) {
 		if p.SNI != "" && peer.secure {
 			peer.sni = p.SNI
 		}
-		if p.Payload != "" && peer.network != "ws" {
-			return q, errors.New("Xray HTTP headers require a WebSocket link")
+		if p.Payload != "" && peer.network != "ws" && peer.network != "xhttp" && peer.network != "splithttp" {
+			return q, errors.New("Xray HTTP headers require a WebSocket or XHTTP link")
 		}
 		if p.Payload != "" {
 			path, header, err := payload(p.Payload, peer.wsHost, peer.port, peer.path)
@@ -247,6 +247,9 @@ func prepare(p Profile) (plan, error) {
 			}
 			peer.path = path
 			peer.headers = header
+		}
+		if peer.udp && (q.proxy != nil || q.dns || q.slip || q.ssh) {
+			return q, errors.New("KCP needs a direct connection; remove the proxy, SSH and DNS tunnel settings")
 		}
 		q.peer = peer
 	} else if p.Payload != "" {
@@ -360,16 +363,22 @@ func (r *Run) startLane(ctx context.Context, q plan, i int, certPath string) (ag
 		dial = withProxy(dial, q.proxy)
 	}
 	if q.xray {
-		// Xray dials the relay only. The relay always targets the imported server
-		// through this particular lane; Xray preserves the original TLS and WS names.
-		relay, e := listen(0)
-		if e != nil {
-			return nil, errors.New("cannot reserve an Xray relay port")
-		}
+		// Chained lanes (proxy, SSH, DNS tunnel) carry TCP only, so Xray dials a
+		// local relay that this lane forwards through the chain. A direct UDP
+		// transport such as KCP has to reach the server itself.
 		target := net.JoinHostPort(q.peer.host, strconv.Itoa(q.peer.port))
-		r.watch(func() { aggregate.Forward(r.ctx, relay, dial, target) })
+		var e error
+		relay := target
+		if !q.peer.udp {
+			ln, err := listen(0)
+			if err != nil {
+				return nil, errors.New("cannot reserve an Xray relay port")
+			}
+			r.watch(func() { aggregate.Forward(r.ctx, ln, dial, target) })
+			relay = local(ln.Addr().(*net.TCPAddr).Port)
+		}
 		endpoint, e = r.launch(ctx, "xray", func(port int) ([]string, []byte) {
-			return []string{"run", "-format", "json", "-c", "stdin:"}, q.peer.config(port, relay.Addr().(*net.TCPAddr).Port)
+			return []string{"run", "-format", "json", "-c", "stdin:"}, q.peer.config(port, relay)
 		}, true)
 		if e != nil {
 			return nil, e
