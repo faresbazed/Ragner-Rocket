@@ -187,9 +187,19 @@
                   <label for="fingerprint">Host key</label>
                   <input id="fingerprint" spellcheck="false" placeholder="SHA256:… (learned if blank)" />
                 </div>
-                <div class="row">
-                  <label for="sniSsh">TLS name</label>
-                  <input id="sniSsh" spellcheck="false" placeholder="Optional SNI" />
+                <div class="row switchRow" id="sshSslRow">
+                  <label for="sshSsl">SSL</label>
+                  <label class="switch"><input type="checkbox" id="sshSsl" /><span></span></label>
+                </div>
+                <div id="sshSslFields" hidden>
+                  <div class="row">
+                    <label for="sniSsh">SNI</label>
+                    <input id="sniSsh" spellcheck="false" placeholder="Optional SNI" />
+                  </div>
+                  <div class="row switchRow">
+                    <label for="allowInsecureSsh">Allow Insecure</label>
+                    <label class="switch"><input type="checkbox" id="allowInsecureSsh" /><span></span></label>
+                  </div>
                 </div>
                 <button type="button" class="row linkRow" id="transportRowSsh">
                   <span class="rowLabel">Transport</span>
@@ -205,11 +215,76 @@
                 </div>
               </div>
 
-              <div class="group" id="slipMain" hidden>
-                <p class="groupNote">
-                  Slipstream reaches a SOCKS5 exit through a DNS tunnel. Open Transport to set the tunnel
-                  domain, resolver and server certificate.
-                </p>
+              <div class="group" id="dnsGroup">
+                <button type="button" class="row linkRow" id="dnsTunnelRow">
+                  <span class="rowLabel">SlowDNS / Slipstream</span>
+                  <span class="rowValue"><span id="dnsTunnelValue">Off</span><i data-icon="chevron-right"></i></span>
+                </button>
+                <div id="dnsFields" hidden>
+                  <div class="row">
+                    <label for="ns">Domain</label>
+                    <input id="ns" spellcheck="false" placeholder="t.example.com" />
+                  </div>
+                  <div class="row">
+                    <label for="resolver">Resolvers</label>
+                    <input id="resolver" spellcheck="false" placeholder="IP:port, comma separated" />
+                  </div>
+                  <div class="row" id="keyRow">
+                    <label for="pubkey">Public Key</label>
+                    <input id="pubkey" spellcheck="false" placeholder="64 hex digits" />
+                  </div>
+                  <div class="row stack" id="certRow">
+                    <div class="line">
+                      <label for="cert">Certificate</label>
+                      <label class="accent file" for="certFile">
+                        <i data-icon="folder-open"></i>Load file
+                        <input id="certFile" type="file" accept=".pem,.crt,.cer,.txt" />
+                      </label>
+                    </div>
+                    <textarea id="cert" rows="3" spellcheck="false" placeholder="PEM or base64 DER certificate"></textarea>
+                  </div>
+                  <p class="hint" id="resolverHint">
+                    Separate resolvers with commas to rotate them across sessions. SlowDNS also accepts HTTPS
+                    resolver URLs.
+                  </p>
+                </div>
+              </div>
+
+              <div class="group" id="advanced">
+                <div class="row switchRow">
+                  <label for="proxyAuth">Authenticate Proxy</label>
+                  <label class="switch"><input type="checkbox" id="proxyAuth" /><span></span></label>
+                </div>
+                <div id="proxyAuthFields" hidden>
+                  <div class="row">
+                    <label for="proxyUser">Proxy Username</label>
+                    <input id="proxyUser" spellcheck="false" autocomplete="off" placeholder="Optional" />
+                  </div>
+                  <div class="row">
+                    <label for="proxyPass">Proxy Password</label>
+                    <input id="proxyPass" type="password" autocomplete="new-password" placeholder="Optional" />
+                    <button type="button" class="icon" data-reveal="proxyPass" aria-label="Show proxy password">
+                      <i data-icon="eye"></i>
+                    </button>
+                  </div>
+                </div>
+                <div class="row">
+                  <label for="proxy">HTTP Proxy</label>
+                  <input id="proxy" spellcheck="false" placeholder="ip:port or host:port" />
+                </div>
+              </div>
+
+              <div class="sectionLabel payloadLabel">Payload</div>
+              <div class="group" id="payloadGroup">
+                <div class="row stack">
+                  <textarea
+                    id="payload"
+                    rows="6"
+                    spellcheck="false"
+                    aria-label="Payload"
+                    placeholder="Optional · leave empty to send no payload"
+                  ></textarea>
+                </div>
               </div>
 
               <div class="group">
@@ -240,23 +315,6 @@
                   </p>
                 </div>
               </div>
-
-              <details id="advanced" class="group advanced">
-                <summary>
-                  <span>Advanced</span><i data-icon="chevron-down"></i>
-                </summary>
-                <div class="row">
-                  <label for="proxy">Upstream proxy</label>
-                  <input id="proxy" type="password" spellcheck="false" placeholder="Optional · http:// or socks5://host:port" />
-                  <button type="button" class="icon" data-reveal="proxy" aria-label="Show proxy">
-                    <i data-icon="eye"></i>
-                  </button>
-                </div>
-                <div class="row stack">
-                  <label for="payload">HTTP payload</label>
-                  <textarea id="payload" rows="3" spellcheck="false" placeholder="Optional · custom upgrade request or headers"></textarea>
-                </div>
-              </details>
 
               <div class="quickActions" id="quickActions">
                 <button type="button" class="row linkRow" id="shareServer">
@@ -337,53 +395,7 @@
                     <span class="rowLabel">Name</span>
                     <span class="rowValue"><span id="sshTrValue">Direct</span><i data-icon="chevron-right"></i></span>
                   </button>
-                  <button type="button" class="row linkRow" id="sshTlsRow">
-                    <span class="rowLabel">TLS mode</span>
-                    <span class="rowValue"><span id="sshTlsValue">Auto</span><i data-icon="chevron-right"></i></span>
-                  </button>
                 </div>
-              </div>
-
-              <div id="underlayGroup">
-                <div class="sectionLabel">Tunnel underlay</div>
-                <div class="group">
-                  <button type="button" class="row linkRow" id="underlayRow">
-                    <span class="rowLabel">Underlay</span>
-                    <span class="rowValue"><span id="underlayValue">Direct</span><i data-icon="chevron-right"></i></span>
-                  </button>
-                </div>
-              </div>
-
-              <div id="dnsGroup" hidden>
-                <div class="sectionLabel">DNS tunnel</div>
-                <div class="group">
-                  <div class="row">
-                    <label for="ns">Domain</label>
-                    <input id="ns" spellcheck="false" placeholder="t.example.com" />
-                  </div>
-                  <div class="row">
-                    <label for="resolver">Resolvers</label>
-                    <input id="resolver" spellcheck="false" placeholder="IP:port, comma separated" />
-                  </div>
-                  <div class="row" id="keyRow">
-                    <label for="pubkey">Public Key</label>
-                    <input id="pubkey" spellcheck="false" placeholder="64 hex digits" />
-                  </div>
-                  <div class="row stack" id="certRow">
-                    <div class="line">
-                      <label for="cert">Certificate</label>
-                      <label class="accent file" for="certFile">
-                        <i data-icon="folder-open"></i>Load file
-                        <input id="certFile" type="file" accept=".pem,.crt,.cer,.txt" />
-                      </label>
-                    </div>
-                    <textarea id="cert" rows="3" spellcheck="false" placeholder="PEM or base64 DER certificate"></textarea>
-                  </div>
-                </div>
-                <p class="hint" id="resolverHint">
-                  Separate resolvers with commas to rotate them across sessions. SlowDNS also accepts HTTPS
-                  resolver URLs.
-                </p>
               </div>
             </section>
 
@@ -564,10 +576,11 @@
         </p>
         <h3>Transports and TLS</h3>
         <p>
-          Open Transport to choose the transport, host, path and the tunnel underlay. Open TLS for SNI,
-          fingerprint, REALITY and other certificate options. Supported Xray transports are TCP, WebSocket,
-          gRPC, XHTTP, HTTPUpgrade, KCP and HTTP header. H2 and QUIC are read from imports but Xray no longer
-          offers them.
+          Open Transport to choose the transport, host and path. SlowDNS / Slipstream is an optional DNS
+          tunnel under both Xray and SSH; the HTTP proxy, payload and SSH SSL options are optional too. Open
+          TLS for SNI, fingerprint, REALITY and other certificate options. Supported Xray transports are
+          TCP, WebSocket, gRPC, XHTTP, HTTPUpgrade, KCP and HTTP header. H2 and QUIC are read from imports but
+          Xray no longer offers them.
         </p>
         <h3>Sessions</h3>
         <p>

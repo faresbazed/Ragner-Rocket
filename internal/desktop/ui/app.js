@@ -15,10 +15,9 @@ const TYPES = {
   shadowsocks: { label: 'Shadowsocks', family: 'xray', sub: 'Xray · method and password' },
   socks: { label: 'SOCKS5', family: 'xray', sub: 'Xray · SOCKS5 exit' },
   http: { label: 'HTTP', family: 'xray', sub: 'Xray · HTTP exit' },
-  ssh: { label: 'SSH', family: 'ssh', sub: 'SSH, TLS, WebSocket, SlowDNS or Slipstream' },
-  slipstream: { label: 'Slipstream', family: 'slipstream', sub: 'SOCKS5 exit over a DNS tunnel' },
+  ssh: { label: 'SSH', family: 'ssh', sub: 'SSH with optional SSL, Proxy, Payload, SlowDNS or Slipstream' },
 };
-const TYPE_ORDER = ['vless', 'vmess', 'trojan', 'shadowsocks', 'socks', 'http', 'ssh', 'slipstream'];
+const TYPE_ORDER = ['vless', 'vmess', 'trojan', 'shadowsocks', 'socks', 'http', 'ssh'];
 
 // The transport picker matches the nine names and subtitles users know from
 // other clients; aliases are translated to Xray's own network names.
@@ -34,21 +33,13 @@ const TRANSPORTS = [
   { value: 'xhttp', label: 'xhttp', sub: 'XHTTP Transport' },
 ];
 const SSH_TRANSPORTS = [
-  { value: 'direct', label: 'direct', sub: 'Direct SSH' },
-  { value: 'tls', label: 'tls', sub: 'SSL / TLS' },
+  { value: 'direct', label: 'direct', sub: 'Direct SSH connection' },
   { value: 'websocket', label: 'websocket', sub: 'WebSocket' },
-  { value: 'slowdns', label: 'slowdns', sub: 'SlowDNS + SSH' },
-  { value: 'slipstream', label: 'slipstream', sub: 'Slipstream + SSH' },
 ];
-const SSH_TLS = [
-  { value: 'auto', label: 'Auto', sub: 'TLS for SSL/TLS and WebSocket, off for Direct' },
-  { value: 'on', label: 'On', sub: 'Always wrap the SSH stream in TLS' },
-  { value: 'off', label: 'Off', sub: 'Never wrap the SSH stream in TLS' },
-];
-const UNDERLAYS = [
-  { value: 'direct', label: 'Direct', sub: 'Xray connects straight to the server' },
-  { value: 'slowdns', label: 'SlowDNS', sub: 'Xray inside a DNSTT tunnel' },
-  { value: 'slipstream', label: 'Slipstream', sub: 'Xray inside a Slipstream DNS tunnel' },
+const DNS_TUNNELS = [
+  { value: 'none', label: 'Off', sub: 'No DNS tunnel' },
+  { value: 'slowdns', label: 'SlowDNS', sub: 'Run the connection inside a DNSTT (SlowDNS) tunnel' },
+  { value: 'slipstream', label: 'Slipstream', sub: 'Run the connection inside a Slipstream DNS tunnel' },
 ];
 const UDP_OPTIONS = [
   { value: 'on', label: 'On', sub: 'Carry UDP when the protocol supports it' },
@@ -108,13 +99,13 @@ function blankDraft() {
     type: 'vless',
     transport: 'websocket',
     tls: 'none',
-    underlay: 'direct',
+    dnsTunnel: 'none',
     udpRelay: 'on',
     fragment: 'off',
     xhttpMode: 'auto',
     headerType: 'none',
     sshTransport: 'direct',
-    sshTls: 'auto',
+    sshTls: 'off',
   };
 }
 let draft = blankDraft();
@@ -222,6 +213,58 @@ function sshTransportLabel(value) {
   const t = SSH_TRANSPORTS.find((x) => x.value === value);
   return t ? (t.value === 'websocket' ? 'WebSocket' : t.label) : value;
 }
+
+// The optional HTTP proxy is typed as host:port (or ip:port); the profile keeps
+// a full proxy URL so the engine can tell http, https and socks5 apart.
+function parseProxy(value) {
+  let text = String(value || '').trim();
+  let scheme = 'http';
+  let user = '', pass = '', auth = false;
+  const match = text.match(/^([a-z][a-z0-9+.-]*):\/\//i);
+  if (match) {
+    scheme = match[1].toLowerCase();
+    text = text.slice(match[0].length);
+  }
+  const at = text.lastIndexOf('@');
+  if (at >= 0) {
+    const info = text.slice(0, at);
+    text = text.slice(at + 1);
+    auth = true;
+    const half = info.indexOf(':');
+    try {
+      user = decodeURIComponent(half >= 0 ? info.slice(0, half) : info);
+      pass = half >= 0 ? decodeURIComponent(info.slice(half + 1)) : '';
+    } catch {
+      user = half >= 0 ? info.slice(0, half) : info;
+      pass = half >= 0 ? info.slice(half + 1) : '';
+    }
+  }
+  return { scheme, host: text.replace(/\/+$/, ''), auth, user, pass };
+}
+
+function buildProxy() {
+  let raw = $('proxy').value.trim();
+  if (!raw) return '';
+  let scheme = 'http';
+  const match = raw.match(/^([a-z][a-z0-9+.-]*):\/\//i);
+  if (match) {
+    scheme = match[1].toLowerCase();
+    raw = raw.slice(match[0].length);
+  }
+  raw = raw.replace(/^\/+|\/+$/g, '');
+  let creds = '';
+  const at = raw.lastIndexOf('@');
+  if (at >= 0) {
+    creds = raw.slice(0, at);
+    raw = raw.slice(at + 1);
+  }
+  if ($('proxyAuth').checked) {
+    const user = $('proxyUser').value.trim();
+    const pass = $('proxyPass').value;
+    if (user || pass) creds = encodeURIComponent(user) + ':' + encodeURIComponent(pass);
+  }
+  return `${scheme}://${creds ? creds + '@' : ''}${raw}`;
+}
 function transportFromNetwork(network, headerType) {
   const n = String(network || 'tcp').toLowerCase();
   const h = String(headerType || '').toLowerCase();
@@ -250,14 +293,15 @@ function transportToProfile() {
 function profileMode() {
   const family = TYPES[draft.type].family;
   if (family === 'xray') {
-    if (draft.underlay === 'slowdns') return 'slowdns-xray';
-    if (draft.underlay === 'slipstream') return 'slipstream-xray';
+    if (draft.dnsTunnel === 'slowdns') return 'slowdns-xray';
+    if (draft.dnsTunnel === 'slipstream') return 'slipstream-xray';
     return 'xray';
   }
-  if (family === 'ssh') {
-    return { direct: 'ssh', tls: 'tls', websocket: 'ws', slowdns: 'slowdns', slipstream: 'slipstream-ssh' }[draft.sshTransport] || 'ssh';
-  }
-  return 'slipstream';
+  if (draft.dnsTunnel === 'slowdns') return 'slowdns';
+  if (draft.dnsTunnel === 'slipstream') return 'slipstream-ssh';
+  if (draft.sshTransport === 'websocket') return 'ws';
+  if (draft.sshTls === 'on') return 'tls';
+  return 'ssh';
 }
 
 function setValue(id, value) {
@@ -276,6 +320,12 @@ function fillInputs(p) {
   }
   $('name').value = p.name || '';
   if (p.sni !== undefined) $('sniSsh').value = p.sni || '';
+  const proxy = parseProxy(p.proxy);
+  $('proxy').value = proxy.host;
+  $('proxyAuth').checked = proxy.auth;
+  $('proxyUser').value = proxy.auth ? proxy.user : '';
+  $('proxyPass').value = proxy.auth ? proxy.pass : '';
+  $('allowInsecureSsh').checked = !!p.allowInsecure;
 }
 
 function resetEditor() {
@@ -289,6 +339,8 @@ function resetEditor() {
   }
   $('mux').checked = true;
   $('autoPing').checked = false;
+  $('proxyAuth').checked = false;
+  $('allowInsecureSsh').checked = false;
   $('sshPort').value = '22';
   $('sessions').value = DEFAULT_SESSIONS;
   $('path').value = '';
@@ -298,11 +350,17 @@ function resetEditor() {
 function draftFromProfile(p, isFull) {
   draft = blankDraft();
   if (isFull) {
-    if (p.mode === 'slipstream') draft.type = 'slipstream';
-    else if (['ssh', 'tls', 'ws', 'slowdns', 'slipstream-ssh'].includes(p.mode)) draft.type = 'ssh';
-    else draft.type = TYPES[p.proto] ? p.proto : 'vless';
-    if (p.mode === 'slowdns-xray') draft.underlay = 'slowdns';
-    else if (p.mode === 'slipstream-xray') draft.underlay = 'slipstream';
+    // A standalone Slipstream profile from an older build is opened as an SSH
+    // profile using the optional Slipstream tunnel, so it stays editable.
+    if (['ssh', 'tls', 'ws', 'slowdns', 'slipstream-ssh', 'slipstream'].includes(p.mode)) {
+      draft.type = 'ssh';
+      draft.sshTransport = p.mode === 'ws' ? 'websocket' : 'direct';
+      draft.sshTls = p.tls === 'on' || (p.tls !== 'off' && ['tls', 'ws'].includes(p.mode)) ? 'on' : 'off';
+      draft.dnsTunnel = p.mode === 'slowdns' ? 'slowdns' : ['slipstream-ssh', 'slipstream'].includes(p.mode) ? 'slipstream' : 'none';
+    } else {
+      draft.type = TYPES[p.proto] ? p.proto : 'vless';
+      draft.dnsTunnel = p.mode === 'slowdns-xray' ? 'slowdns' : p.mode === 'slipstream-xray' ? 'slipstream' : 'none';
+    }
     if (TYPES[draft.type].family === 'xray') {
       draft.transport = transportFromNetwork(p.network, p.headerType);
       draft.tls = ['none', 'tls', 'reality'].includes(String(p.security).toLowerCase()) ? String(p.security).toLowerCase() : 'none';
@@ -311,9 +369,6 @@ function draftFromProfile(p, isFull) {
       draft.xhttpMode = p.xhttpMode || 'auto';
       draft.headerType = p.headerType || 'none';
       if (p.headerType === 'none') draft.headerType = 'none';
-    } else if (TYPES[draft.type].family === 'ssh') {
-      draft.sshTransport = { ssh: 'direct', tls: 'tls', ws: 'websocket', slowdns: 'slowdns', 'slipstream-ssh': 'slipstream' }[p.mode] || 'direct';
-      draft.sshTls = ['auto', 'on', 'off'].includes(p.tls) ? p.tls : 'auto';
     }
   } else {
     // fields read from a share link or an Xray JSON configuration
@@ -332,15 +387,16 @@ function renderSummary() {
   $('typeValue').textContent = TYPES[draft.type].label;
   $('xrayMain').hidden = family !== 'xray';
   $('sshMain').hidden = family !== 'ssh';
-  $('slipMain').hidden = family !== 'slipstream';
   $('transportValue').textContent = transportLabel(draft.transport);
   $('transportValueSsh').textContent = sshTransportLabel(draft.sshTransport);
   $('tlsValue').textContent = draft.tls === 'none' ? 'Off' : draft.tls === 'reality' ? 'Reality' : 'On';
   $('udpValue').textContent = draft.udpRelay === 'off' ? 'Off' : 'On';
   $('trNameValue').textContent = transportLabel(draft.transport);
-  $('underlayValue').textContent = (UNDERLAYS.find((u) => u.value === draft.underlay) || { label: 'Direct' }).label;
+  $('dnsTunnelValue').textContent = (DNS_TUNNELS.find((u) => u.value === draft.dnsTunnel) || { label: 'Off' }).label;
   $('sshTrValue').textContent = sshTransportLabel(draft.sshTransport);
-  $('sshTlsValue').textContent = draft.sshTls[0].toUpperCase() + draft.sshTls.slice(1);
+  $('sshSsl').checked = draft.sshTls === 'on';
+  $('sshSslFields').hidden = draft.sshTls !== 'on';
+  $('proxyAuthFields').hidden = !$('proxyAuth').checked;
   $('trXhttpModeValue').textContent = draft.xhttpMode || 'auto';
   $('trHeaderTypeValue').textContent = draft.headerType || 'none';
   $('fragmentValue').textContent = draft.fragment === 'tlshello' ? 'On' : 'Off';
@@ -359,14 +415,13 @@ function renderSummary() {
   $('uuid').placeholder = proto === 'vless' || proto === 'vmess' ? 'UUID' : proto === 'socks' || proto === 'http' ? 'Optional · user:password' : 'Password';
 
   // SSH local fields: SlowDNS supplies the SSH destination from the server.
-  const slow = family === 'ssh' && draft.sshTransport === 'slowdns';
+  const slow = family === 'ssh' && draft.dnsTunnel === 'slowdns';
   $('sshHostRow').hidden = slow;
   $('sshPortRow').hidden = slow;
 
   // Transport page.
   $('xrayTransport').hidden = family !== 'xray';
   $('sshTransport').hidden = family !== 'ssh';
-  $('underlayGroup').hidden = family !== 'xray';
   const t = draft.transport;
   const hasHost = ['websocket', 'http', 'httpupgrade', 'xhttp'].includes(t);
   $('trHostRow').hidden = family !== 'xray' || !hasHost;
@@ -379,16 +434,11 @@ function renderSummary() {
   $('trSeedRow').hidden = family !== 'xray' || t !== 'mkcp';
   $('trEarlyRow').hidden = family !== 'xray' || t !== 'websocket';
   $('trExtraRow').hidden = family !== 'xray' || t !== 'xhttp';
-  $('sshTlsRow').hidden = family !== 'ssh' || !['direct', 'tls', 'websocket'].includes(draft.sshTransport);
 
-  // DNS tunnel fields.
-  const dnsOn =
-    (family === 'xray' && draft.underlay !== 'direct') ||
-    (family === 'ssh' && ['slowdns', 'slipstream'].includes(draft.sshTransport)) ||
-    family === 'slipstream';
-  const slowdns = family === 'xray' ? draft.underlay === 'slowdns' : family === 'ssh' ? draft.sshTransport === 'slowdns' : false;
-  const slipstream = family === 'xray' ? draft.underlay === 'slipstream' : family === 'ssh' ? draft.sshTransport === 'slipstream' : family === 'slipstream';
-  $('dnsGroup').hidden = !dnsOn;
+  // SlowDNS / Slipstream are optional and mutually exclusive, under both Xray and SSH.
+  const slowdns = draft.dnsTunnel === 'slowdns';
+  const slipstream = draft.dnsTunnel === 'slipstream';
+  $('dnsFields').hidden = draft.dnsTunnel === 'none';
   $('keyRow').hidden = !slowdns;
   $('certRow').hidden = !slipstream;
   $('resolverHint').textContent = slowdns
@@ -403,10 +453,10 @@ function updateHints() {
   let message = '';
   if (family === 'xray') {
     const proto = draft.type;
-    const underlayOff = draft.underlay !== 'direct';
+    const underlayOff = draft.dnsTunnel !== 'none';
     const nativeUDP = ['vless', 'vmess', 'trojan'].includes(proto);
     const datagram = ['shadowsocks', 'socks'].includes(proto);
-    const proxy = $('proxy').value.trim();
+    const proxy = buildProxy();
     const plugin = /(^|\n)\s*plugin=/i.test($('extra').value);
     udp = draft.udpRelay !== 'off' && !underlayOff && (nativeUDP || datagram && !proxy && !plugin);
     message = udp
@@ -434,13 +484,12 @@ function updateRouteText() {
     return;
   }
   const family = TYPES[draft.type].family;
+  const dns = draft.dnsTunnel === 'slowdns' ? 'SlowDNS · ' : draft.dnsTunnel === 'slipstream' ? 'Slipstream · ' : '';
   if (family === 'xray') {
-    const under = draft.underlay === 'slowdns' ? 'SlowDNS · ' : draft.underlay === 'slipstream' ? 'Slipstream · ' : '';
-    $('route').textContent = `${under}${TYPES[draft.type].label} · ${transportLabel(draft.transport)}`;
-  } else if (family === 'ssh') {
-    $('route').textContent = `SSH · ${sshTransportLabel(draft.sshTransport)}`;
+    $('route').textContent = `${dns}${TYPES[draft.type].label} · ${transportLabel(draft.transport)}`;
   } else {
-    $('route').textContent = 'Slipstream';
+    const ssl = draft.sshTls === 'on' ? ' · SSL' : '';
+    $('route').textContent = `${dns}SSH · ${sshTransportLabel(draft.sshTransport)}${ssl}`;
   }
 }
 
@@ -519,7 +568,7 @@ function buildProfile() {
   p.name = $('name').value.trim();
   p.sessions = Math.min(32, Math.max(1, Math.round(Number($('sessions').value)) || 1));
   p.autoPing = $('autoPing').checked;
-  p.proxy = $('proxy').value.trim();
+  p.proxy = buildProxy();
   p.payload = $('payload').value.trim();
   if (family === 'xray') {
     p.proto = draft.type;
@@ -557,13 +606,13 @@ function buildProfile() {
     p.tfo = $('tfo').checked;
     p.mux = $('mux').checked;
     p.udpRelay = draft.udpRelay;
-    if (draft.underlay !== 'direct') {
+    if (draft.dnsTunnel !== 'none') {
       p.ns = $('ns').value.trim();
       p.resolver = $('resolver').value.trim();
-      p.pubkey = $('pubkey').value.trim();
-      p.cert = $('cert').value.trim();
+      p.pubkey = draft.dnsTunnel === 'slowdns' ? $('pubkey').value.trim() : '';
+      p.cert = draft.dnsTunnel === 'slipstream' ? $('cert').value.trim() : '';
     }
-  } else if (family === 'ssh') {
+  } else {
     p.host = $('host').value.trim();
     p.sshPort = Number($('sshPort').value) || 22;
     p.username = $('username').value.trim();
@@ -573,17 +622,14 @@ function buildProfile() {
     p.fingerprint = $('fingerprint').value.trim();
     p.sni = $('sniSsh').value.trim();
     p.tls = draft.sshTls;
-    if (['slowdns', 'slipstream'].includes(draft.sshTransport)) {
+    p.allowInsecure = $('allowInsecureSsh').checked;
+    if (draft.dnsTunnel !== 'none') {
       p.ns = $('ns').value.trim();
       p.resolver = $('resolver').value.trim();
-      p.pubkey = $('pubkey').value.trim();
-      p.cert = $('cert').value.trim();
+      p.pubkey = draft.dnsTunnel === 'slowdns' ? $('pubkey').value.trim() : '';
+      p.cert = draft.dnsTunnel === 'slipstream' ? $('cert').value.trim() : '';
     }
-    if (draft.sshTransport === 'slowdns') p.host = '';
-  } else {
-    p.ns = $('ns').value.trim();
-    p.resolver = $('resolver').value.trim();
-    p.cert = $('cert').value.trim();
+    if (draft.dnsTunnel === 'slowdns') p.host = '';
   }
   return p;
 }
@@ -678,7 +724,9 @@ async function openProfileObject(p) {
   resetEditor();
   draftFromProfile(profile, true);
   fillInputs(profile);
-  if (TYPES[draft.type].family === 'ssh') $('sniSsh').value = profile.sni || '';
+  if (profile.mode === 'slipstream') {
+    notice('This old Slipstream configuration is now SSH with the Slipstream DNS tunnel; add the SSH server details and Save.');
+  }
   if (!profile.path) $('path').value = '';
   selected = profile.name || '';
   selectedID = profile.id || '';
@@ -1384,9 +1432,11 @@ $('typeRow').onclick = () =>
       const after = TYPES[value].family;
       draft.type = value;
       if (before !== after) {
-        draft.transport = after === 'xray' ? 'websocket' : after === 'ssh' ? 'direct' : 'none';
-        draft.underlay = 'direct';
+        draft.transport = after === 'xray' ? 'websocket' : 'direct';
+        draft.dnsTunnel = 'none';
         draft.tls = 'none';
+        draft.sshTransport = 'direct';
+        draft.sshTls = 'off';
       }
       renderSummary();
     },
@@ -1408,9 +1458,9 @@ $('trNameRow').onclick = () =>
     if (value === 'mkcp' && !draft.headerType) draft.headerType = 'none';
     renderSummary();
   });
-$('underlayRow').onclick = () =>
-  openPicker('Tunnel underlay', UNDERLAYS, draft.underlay, (value) => {
-    draft.underlay = value;
+$('dnsTunnelRow').onclick = () =>
+  openPicker('SlowDNS / Slipstream', DNS_TUNNELS, draft.dnsTunnel, (value) => {
+    draft.dnsTunnel = value;
     renderSummary();
   });
 $('sshTrNameRow').onclick = () =>
@@ -1418,11 +1468,14 @@ $('sshTrNameRow').onclick = () =>
     draft.sshTransport = value;
     renderSummary();
   });
-$('sshTlsRow').onclick = () =>
-  openPicker('TLS mode', SSH_TLS, draft.sshTls, (value) => {
-    draft.sshTls = value;
-    renderSummary();
-  });
+$('sshSsl').onchange = () => {
+  draft.sshTls = $('sshSsl').checked ? 'on' : 'off';
+  renderSummary();
+};
+$('proxyAuth').onchange = () => {
+  $('proxyAuthFields').hidden = !$('proxyAuth').checked;
+  updateHints();
+};
 $('trXhttpModeRow').onclick = () =>
   openPicker('XHTTP mode', XHTTP_MODES, draft.xhttpMode, (value) => {
     draft.xhttpMode = value;

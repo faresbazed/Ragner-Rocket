@@ -10,7 +10,7 @@ The session pool, grouped editor and import/export are in the 0.5.0 source and l
 
 1. Download `ragnar-rocket-windows-amd64.exe`. Right-click it and choose **Run as administrator** — the Windows VPN adapter needs elevation. The dashboard opens in a Microsoft Edge app window or your default browser.
 2. With no configuration yet, press **Add configuration** and choose **Manually**, **Import from clipboard** or **Import from file**. A share link (`vless://`, `vmess://`, `trojan://`, `ss://`, `socks://`, `http://`), a backup or an Xray client configuration JSON opens in the grouped editor populated with its fields.
-3. The main screen has **Type**, Address, Port, UUID/Password, protocol-specific Encryption/Method/Flow, a **Transport** row, a **TLS** row, Muxing, TCP Fast Open, UDP Relay and Remarks. **Transport** opens the nine-name picker (none/TCP, http, h2, websocket, mkcp, grpc, quic, httpupgrade, xhttp) with Host, Path, Service Name, Mode, Authority, Header Type, Seed, Early Data and Extra shown per transport. **TLS** opens the TLS/REALITY page with Allow Insecure, SNI, ECH, ALPN, HTTP2, Fingerprint, Public Key, Short ID, SpiderX, Verify name and Fragment. Nothing is edited as raw JSON.
+3. The main screen has **Type**, Address, Port, UUID/Password, protocol-specific Encryption/Method/Flow, a **Transport** row, a **TLS** row, Muxing, TCP Fast Open, UDP Relay and Remarks. **Transport** opens the nine-name picker (none/TCP, http, h2, websocket, mkcp, grpc, quic, httpupgrade, xhttp) with Host, Path, Service Name, Mode, Authority, Header Type, Seed, Early Data and Extra shown per transport. **TLS** opens the TLS/REALITY page with Allow Insecure, SNI, ECH, ALPN, HTTP2, Fingerprint, Public Key, Short ID, SpiderX, Verify name and Fragment. Nothing is edited as raw JSON. Under both Xray and SSH, the optional **SlowDNS / Slipstream** row switches between Off, SlowDNS and Slipstream (only one can be used) and shows that tunnel's fields inline; **Authenticate Proxy**, **HTTP Proxy** (`ip:port` or `host:port`) and the **Payload** box are optional, and SSH has an **SSL** switch that reveals SNI and Allow Insecure.
 4. Press **Save** to keep the configuration, or **Connect**. The remote connection opens on demand. Test it by opening a site in any app. VPN readiness alone does not verify the remote account.
 5. Leave the dashboard open. **Disconnect** stops the sessions. The exit icon stops them and closes the app. Closing or reloading the dashboard without quitting ends control of that session; the app stops about 100 seconds after its last dashboard request.
 
@@ -20,13 +20,12 @@ Configurations are encrypted for the current Windows user under `%APPDATA%\Ragna
 
 | Protocol | Transport | Required settings |
 | --- | --- | --- |
-| Xray | Direct | VLESS, VMess, Trojan, Shadowsocks, SOCKS or HTTP. Supports TCP, WebSocket, HTTPUpgrade, gRPC, XHTTP and KCP. |
-| Xray | SlowDNS underlay | Xray settings **and** SlowDNS domain, 64 hex digits DNSTT public key, resolver list. |
-| Xray | Slipstream underlay | Xray settings **and** Slipstream domain, resolver list and server certificate. |
-| SSH | Direct, SSL / TLS, WebSocket | Server, port, username, password or private key (and passphrase if encrypted), and optionally an SSH host key fingerprint in `SHA256:…` format. **SSH TLS** defaults to on for SSL / TLS and WebSocket, off for Direct. |
-| SSH | SlowDNS | Delegated tunnel domain, DNSTT public key, resolver list, SSH username, password or private key. The server supplies the SSH destination. |
-| SSH | Slipstream | Slipstream settings plus the SSH server, port, login. The SOCKS5 exit must be able to reach the SSH server. |
-| Slipstream | Slipstream | Delegated tunnel domain, resolver list and server certificate (PEM or base64 DER). The server must forward to an unauthenticated SOCKS5 endpoint. |
+| Xray | Direct | VLESS, VMess, Trojan, Shadowsocks, SOCKS or HTTP. Supports TCP, WebSocket, HTTPUpgrade, gRPC, XHTTP and KCP, with optional HTTP proxy, payload, and SlowDNS or Slipstream tunnel. |
+| Xray | SlowDNS (optional) | Xray settings **and** SlowDNS domain, 64 hex digits DNSTT public key, resolver list. |
+| Xray | Slipstream (optional) | Xray settings **and** Slipstream domain, resolver list and server certificate. |
+| SSH | Direct or WebSocket | Server, port, username, password or private key (and passphrase if encrypted), optional SSH host key fingerprint in `SHA256:…` format, optional SSL (SNI, Allow Insecure), HTTP proxy and payload. |
+| SSH | SlowDNS (optional) | Delegated tunnel domain, DNSTT public key, resolver list, SSH username, password or private key. The server supplies the SSH destination. |
+| SSH | Slipstream (optional) | Slipstream settings plus the SSH server, port, login. The SOCKS5 exit must be able to reach the SSH server. |
 
 **For Ragnar-Panel:** use the SSH fingerprint for the daemon that actually terminates the tunnel, which may differ between OpenSSH and Dropbear. Obtain it from the server operator. On a server you manage, `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256` displays the OpenSSH Ed25519 fingerprint. The client prefers Ed25519, then ECDSA and RSA/SHA2. A blank fingerprint is learned on the first connection and can be pinned from the dashboard. For Slipstream use the exported public certificate. SlowDNS and Slipstream require separate matching DNS server setups. In a chained mode the inner Xray server must be reachable from the DNS tunnel exit.
 
@@ -61,7 +60,7 @@ The dashboard names the transport and shows how many sessions are online, on sta
 
 The app always connects as a VPN: Windows creates a temporary Wintun adapter through the bundled sing-box, and Android creates a `VpnService` adapter. Both forward TCP and supported UDP flows to an **internal loopback SOCKS5 bridge** bound to `127.0.0.1`; its port is chosen automatically for each connection and is not exposed or documented for other apps. That internal bridge is only the TUN-to-session-pool transport (the same role TUN2SOCKS plays in other clients). The former user-facing local proxy mode and the externally managed SOCKS5 endpoint backend have been removed: there is no "Local proxy" routing option, no SOCKS address to copy, and no `socks5` endpoint list in the app or the CLI.
 
-The upstream proxy setting accepts `http://`, `https://` or `socks5://` with a host and port and optional URL-encoded username and password. For direct SSH or Xray the proxy comes first. With a DNS transport the proxy runs **inside** the DNS tunnel, before Xray or the destination.
+The **HTTP Proxy** field accepts `ip:port` or `host:port` and optional Proxy Username and Proxy Password when Authenticate Proxy is on; it is saved as an `http://`, `https://` or `socks5://` URL with URL-encoded credentials. For direct SSH or Xray the proxy comes first. With a DNS transport the proxy runs **inside** the DNS tunnel, before Xray or the destination.
 
 Transport options map to Xray as follows: none → `tcp`, http → `tcp` with `headerType=http`, websocket → `ws`, mkcp → `kcp`, grpc → `grpc` (with Service Name, Authority and Multi mode), httpupgrade → `httpupgrade`, xhttp → `xhttp` (with Path, Host, Mode, Authority and optional Extra options). Imported aliases (`tcp`/`raw` → none, `ws` → websocket, `kcp` → mkcp, `splithttp` → xhttp) are translated on import. Xray removed H2 and QUIC transports; a link or JSON using them is imported and shown so it can be edited, and connecting reports that the transport is no longer offered.
 

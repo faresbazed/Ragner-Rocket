@@ -413,3 +413,26 @@ func TestRejectUntrustedTLS(t *testing.T) {
 		t.Fatal("accepted untrusted TLS certificate")
 	}
 }
+
+func TestSSHAllowInsecureSkipsCertificateCheck(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	addr := srv.Listener.Addr().String()
+	dial := func(insecure bool) error {
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			return err
+		}
+		s, err := secureWith(context.Background(), c, "wrong.example.org", insecure)
+		if err == nil {
+			s.Close()
+		}
+		return err
+	}
+	if err := dial(false); err == nil {
+		t.Fatal("a wrong server name must fail certificate verification")
+	}
+	if err := dial(true); err != nil {
+		t.Fatalf("Allow Insecure should skip certificate verification: %v", err)
+	}
+}

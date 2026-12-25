@@ -1355,6 +1355,10 @@ main {
 #recentWrap .sectionLabel {
   text-align: center;
 }
+.sectionLabel.payloadLabel {
+  text-align: center;
+  margin-bottom: 6px;
+}
 
 .editorScreen {
   width: min(640px, 100%);

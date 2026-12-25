@@ -20,7 +20,11 @@ import (
 )
 
 func secure(ctx context.Context, c net.Conn, name string) (net.Conn, error) {
-	t := tls.Client(c, &tls.Config{ServerName: name, MinVersion: tls.VersionTLS12})
+	return secureWith(ctx, c, name, false)
+}
+
+func secureWith(ctx context.Context, c net.Conn, name string, insecure bool) (net.Conn, error) {
+	t := tls.Client(c, &tls.Config{ServerName: name, MinVersion: tls.VersionTLS12, InsecureSkipVerify: insecure})
 	if err := t.HandshakeContext(ctx); err != nil {
 		c.Close()
 		return nil, errors.New("TLS handshake failed; check the server name and certificate")
@@ -267,7 +271,7 @@ func (r *laneRun) openSSH(ctx context.Context, q plan, dialTarget, sshTarget str
 		if name == "" {
 			name = q.Host
 		}
-		secured, tlsErr := secure(ctx, raw, name)
+		secured, tlsErr := secureWith(ctx, raw, name, q.AllowInsecure)
 		if tlsErr == nil {
 			raw = secured
 		} else {
