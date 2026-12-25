@@ -148,8 +148,9 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
-
+      # The runner image already ships the Android SDK and its cmdline-tools.
+      # android-actions/setup-android calls "sdkmanager tools", a package the
+      # SDK repository no longer has, which fails the job before it starts.
       - name: Install Android SDK platform, build-tools and NDK r28c
         run: |
           yes | sdkmanager --licenses >/dev/null || true
