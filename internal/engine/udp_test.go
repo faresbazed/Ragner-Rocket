@@ -21,7 +21,7 @@ func TestProfileUDP(t *testing.T) {
 		mode, protocol string
 		want           bool
 	}{
-		{"local", "", true}, {"xray", "vless", true}, {"xray", "vmess", true}, {"xray", "trojan", true}, {"xray", "shadowsocks", true}, {"xray", "socks", true}, {"xray", "http", false},
+		{"xray", "vless", true}, {"xray", "vmess", true}, {"xray", "trojan", true}, {"xray", "shadowsocks", true}, {"xray", "socks", true}, {"xray", "http", false},
 		{"ssh", "", false}, {"ws", "", false}, {"tls", "", false}, {"slowdns", "", false}, {"slowdns-xray", "vless", false}, {"slipstream-xray", "vless", false}, {"slipstream", "", false}, {"slipstream-ssh", "", false},
 	} {
 		q := plan{Profile: Profile{Mode: tc.mode}, peer: peer{protocol: tc.protocol}}
@@ -147,7 +147,6 @@ func TestXrayUDP(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	for _, tc := range []struct{ mode, link string }{
-		{"local", ""},
 		{"xray", "socks://" + exit.Addr().String()},
 		{"xray", fmt.Sprintf("vless://%s@127.0.0.1:%d?type=tcp", id, port)},
 	} {
@@ -156,7 +155,7 @@ func TestXrayUDP(t *testing.T) {
 			name = tc.mode
 		}
 		t.Run(name, func(t *testing.T) {
-			p := Profile{Mode: tc.mode, Sessions: 2, Port: freePort(t), Link: tc.link, Endpoints: []string{exit.Addr().String(), exit.Addr().String()}}
+			p := Profile{Mode: tc.mode, Sessions: 2, Port: freePort(t), Link: tc.link}
 			r := run(t, p)
 			if !r.UDPEnabled() || !r.Stats().UDPEnabled {
 				t.Fatal("UDP disabled on eligible profile")
@@ -186,7 +185,8 @@ func TestXrayUDP(t *testing.T) {
 				time.Sleep(time.Millisecond)
 			}
 			st := r.Stats()
-			if st.Up != 5300 || st.Down != 5300 || st.Active != 2 || st.Lanes[0].Down != 2650 || st.Lanes[1].Up != 2650 {
+			// The first association uses the only online session; the pool widens for the next stream.
+			if st.Up != 5300 || st.Down != 5300 || st.Active != 2 || st.Lanes[0].Down != 5300 || st.Lanes[0].Up != 5300 {
 				t.Fatalf("unexpected payload counts: %+v", st)
 			}
 			r.Close()

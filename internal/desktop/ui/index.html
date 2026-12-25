@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
     <title>Ragnar-Rocket</title>
     <link rel="icon" href="favicon.ico" />
     <link rel="stylesheet" href="style.css" />
@@ -42,7 +42,7 @@
               <i data-icon="power"></i><span id="action">Connect</span>
             </button>
           </div>
-          <div id="routeLabel"><i data-icon="route"></i><span id="route">Xray · Direct</span></div>
+          <div id="routeLabel"><i data-icon="route"></i><span id="route">No configuration</span></div>
         </div>
         <div class="metrics">
           <div>
@@ -54,369 +54,422 @@
             <strong id="up">0</strong> <span id="upUnit">B/s</span>
           </div>
         </div>
-        <div class="listener">
-          <div><i data-icon="ethernet-port"></i><span id="listenerMode">SOCKS5</span></div>
-          <button class="quiet" id="copy" title="Copy local address">
-            <span id="address">127.0.0.1:1080</span><i data-icon="copy"></i>
-          </button>
+      </section>
+
+      <section id="empty" class="emptyState" hidden>
+        <div class="emptyCard">
+          <img src="mark.png" alt="" class="emptyMark" />
+          <h1>No configurations yet</h1>
+          <p>
+            Ragnar-Rocket starts with nothing configured. Add a server once and every app goes through the
+            VPN.
+          </p>
+          <div class="emptyActions" id="addIdle">
+            <button type="button" class="primary" id="addConfig"><i data-icon="plus"></i>Add configuration</button>
+          </div>
+          <div class="emptyActions" id="addChoice" hidden>
+            <button type="button" class="accent" id="addManual"><i data-icon="sliders-horizontal"></i>Manually</button>
+            <button type="button" class="accent" id="addClipboard">
+              <i data-icon="clipboard-paste"></i>Import from clipboard
+            </button>
+            <button type="button" class="accent" id="addFile"><i data-icon="folder-open"></i>Import from file</button>
+            <button type="button" class="quiet" id="addCancel">Cancel</button>
+          </div>
+          <div id="recentWrap" hidden>
+            <div class="sectionLabel">Saved configurations</div>
+            <div id="recentList" class="pickerList"></div>
+          </div>
         </div>
       </section>
-      <form id="setup" autocomplete="off" novalidate>
-        <div class="heading">
-          <h1 id="heading">Connection setup</h1>
-          <button type="button" class="accent" id="save">
-            <i data-icon="bookmark"></i>Save profile
-          </button>
-          <button type="button" class="accent" id="pingSessions" hidden>Ping all sessions</button>
-        </div>
+
+      <form id="setup" autocomplete="off" novalidate hidden>
         <p id="sessionStatus" role="status" hidden></p>
         <div id="hostKeyNote" hidden>
           <p class="hint" id="hostKeyText"></p>
           <button type="button" id="pinHostKey" class="accent">Pin this key</button>
         </div>
         <p class="hint" id="udpHint" role="status"></p>
+
         <fieldset id="options" disabled>
-          <div class="block">
-            <div class="label" id="protocolLabel">Protocol</div>
-            <div class="choices" role="radiogroup" aria-labelledby="protocolLabel">
-              <label
-                ><input type="radio" name="protocol" value="xray" checked /><span
-                  ><i data-icon="zap"></i>Xray</span
-                ></label
-              >
-              <label
-                ><input type="radio" name="protocol" value="ssh" /><span
-                  ><i data-icon="square-terminal"></i>SSH</span
-                ></label
-              >
-              <label
-                ><input type="radio" name="protocol" value="local" /><span
-                  ><i data-icon="network"></i>SOCKS5</span
-                ></label
-              >
-            </div>
-          </div>
-          <div class="block" id="transportRow">
-            <label for="transport">Transport</label>
-            <div class="select">
-              <i data-icon="route"></i
-              ><select id="transport"></select
-              ><i data-icon="chevron-down"></i>
-            </div>
-          </div>
-          <div id="linkRow" class="block">
-            <label for="link">Xray share link</label>
-            <div class="entry">
-              <input
-                type="password"
-                id="link"
-                placeholder="vless://, vmess://, trojan://, ss://, socks:// or http://"
-                spellcheck="false"
-                autocomplete="off"
-              /><button type="button" class="icon" data-reveal="link" aria-label="Show link">
-                <i data-icon="eye"></i></button
-              ><button type="button" id="paste" class="accent">
-                <i data-icon="clipboard-paste"></i>Paste
-              </button>
-            </div>
-          </div>
-          <div id="manualRow" class="block" hidden>
-            <details id="manual">
-              <summary>
-                <i data-icon="sliders-horizontal"></i>Connection details<i data-icon="chevron-down"></i>
-              </summary>
-              <p class="hint" id="manualHint">
-                Paste a link above and press Fill from link, or enter the details yourself. Every value is used
-                exactly as entered, including a server name that differs from the certificate.
-              </p>
-              <button type="button" id="import" class="accent">
-                <i data-icon="clipboard-paste"></i>Fill from link
-              </button>
-              <div class="pair">
-                <div>
-                  <label for="proto">Protocol</label>
-                  <div class="select">
-                    <select id="proto">
-                      <option value="vless">VLESS</option>
-                      <option value="vmess">VMess</option>
-                      <option value="trojan">Trojan</option>
-                      <option value="shadowsocks">Shadowsocks</option>
-                      <option value="socks">SOCKS5</option>
-                      <option value="http">HTTP</option>
-                    </select>
-                  </div>
+          <div id="editorScreens">
+            <!-- Main server edit screen -->
+            <section id="screenMain" class="editorScreen">
+              <div class="editorBar">
+                <button type="button" class="icon" id="editorBack" aria-label="Back to configurations">
+                  <i data-icon="chevron-left"></i>
+                </button>
+                <span class="editorTitle" id="editorTitle">New configuration</span>
+                <button type="button" class="saveLink" id="save">Save</button>
+              </div>
+
+              <div class="group" id="typeGroup">
+                <button type="button" class="row linkRow" id="typeRow">
+                  <span class="rowLabel">Type</span>
+                  <span class="rowValue"><span id="typeValue">VLESS</span><i data-icon="chevron-right"></i></span>
+                </button>
+              </div>
+
+              <div class="group" id="xrayMain">
+                <div class="row">
+                  <label for="serverHost">Address</label>
+                  <input id="serverHost" spellcheck="false" placeholder="example.com" />
                 </div>
-                <div>
-                  <label for="security">Security</label>
-                  <div class="select">
-                    <select id="security">
-                      <option value="tls">TLS</option>
-                      <option value="none">None</option>
-                      <option value="reality">REALITY</option>
-                    </select>
-                  </div>
+                <div class="row">
+                  <label for="serverPort">Port</label>
+                  <input id="serverPort" type="number" min="1" max="65535" inputmode="numeric" placeholder="443" />
                 </div>
-              </div>
-              <div class="pair host">
-                <div>
-                  <label for="serverHost">Server address</label
-                  ><input id="serverHost" spellcheck="false" placeholder="fares.cc.cd" />
-                </div>
-                <div>
-                  <label for="serverPort">Port</label
-                  ><input id="serverPort" type="number" min="1" max="65535" placeholder="443" />
-                </div>
-              </div>
-              <div class="block">
-                <label for="uuid">UUID or password</label
-                ><input id="uuid" spellcheck="false" autocomplete="off" />
-              </div>
-              <div class="pair">
-                <div>
-                  <label for="network">Transport</label>
-                  <div class="select">
-                    <select id="network">
-                      <option value="ws">WebSocket</option>
-                      <option value="tcp">TCP</option>
-                      <option value="grpc">gRPC</option>
-                      <option value="xhttp">XHTTP</option>
-                      <option value="httpupgrade">HTTPUpgrade</option>
-                      <option value="kcp">KCP</option>
-                    </select>
-                  </div>
-                </div>
-                <div>
-                  <label for="path">Path</label><input id="path" spellcheck="false" placeholder="/" />
-                </div>
-              </div>
-              <div class="pair">
-                <div>
-                  <label for="hostHeader">Host header</label
-                  ><input id="hostHeader" spellcheck="false" />
-                </div>
-                <div>
-                  <label for="serviceName">gRPC service</label
-                  ><input id="serviceName" spellcheck="false" />
-                </div>
-              </div>
-              <div class="pair">
-                <div>
-                  <label for="alpn">ALPN</label
-                  ><input id="alpn" spellcheck="false" placeholder="h2,http/1.1" />
-                </div>
-                <div>
-                  <label for="fp">Fingerprint</label
-                  ><input id="fp" spellcheck="false" placeholder="chrome" />
-                </div>
-              </div>
-              <div class="pair">
-                <div>
-                  <label for="flow">Flow</label
-                  ><input id="flow" spellcheck="false" placeholder="xtls-rprx-vision" />
-                </div>
-                <div>
-                  <label for="encryption">Encryption</label
-                  ><input id="encryption" spellcheck="false" placeholder="none" />
-                </div>
-              </div>
-              <div class="pair">
-                <div>
-                  <label for="pbk">REALITY public key</label
-                  ><input id="pbk" spellcheck="false" />
-                </div>
-                <div>
-                  <label for="sid">Short ID</label><input id="sid" spellcheck="false" />
-                </div>
-              </div>
-              <div class="block">
-                <label for="spx">REALITY spiderX</label
-                ><input id="spx" spellcheck="false" placeholder="/" />
-              </div>
-              <div class="block">
-                <label for="verifyName">Verify certificate as <small>Optional</small></label
-                ><input
-                  id="verifyName"
-                  spellcheck="false"
-                  placeholder="Check the certificate against this name"
-                />
-              </div>
-              <label class="autoCheck"
-                ><input type="checkbox" id="allowInsecure" />Allow insecure, connect without checking the
-                certificate</label
-              >
-            </details>
-          </div>
-          <div class="block" id="dnsRows" hidden>
-            <div class="pair">
-              <div>
-                <label for="ns" id="domainLabel">Tunnel domain</label
-                ><input id="ns" placeholder="t.example.com" spellcheck="false" required />
-              </div>
-              <div>
-                <label for="resolver">DNS resolvers</label
-                ><input id="resolver" placeholder="IP:port" aria-describedby="resolverHint" spellcheck="false" required />
-              </div>
-            </div>
-            <p class="hint" id="resolverHint">Separate resolvers with commas to rotate them across sessions.</p>
-            <div id="keyRow" class="block">
-              <label for="pubkey">SlowDNS public key</label
-              ><input id="pubkey" placeholder="64 hexadecimal characters" spellcheck="false" required />
-            </div>
-            <div id="certRow" class="block">
-              <div class="line">
-                <label for="cert">Slipstream certificate</label
-                ><label class="accent file" for="certFile"
-                  ><i data-icon="folder-open"></i>Load file<input
-                    id="certFile"
-                    type="file"
-                    accept=".pem,.crt,.cer,.txt"
-                /></label>
-              </div>
-              <textarea
-                id="cert"
-                rows="3"
-                placeholder="Paste the server certificate"
-                spellcheck="false"
-                required
-              ></textarea>
-            </div>
-          </div>
-          <div id="sshRows" class="block" hidden>
-            <p id="slowNote" class="hint">
-              SlowDNS forwards to SSH. Use the account and SSH fingerprint from your server.
-            </p>
-            <div id="hostRow" class="pair host">
-              <div>
-                <label for="host">SSH host</label
-                ><input id="host" placeholder="Server IP or hostname" spellcheck="false" required />
-              </div>
-              <div>
-                <label for="sshPort">Port</label
-                ><input id="sshPort" type="number" value="22" min="1" max="65535" required />
-              </div>
-            </div>
-            <div class="pair block">
-              <div>
-                <label for="username">Username</label><input id="username" spellcheck="false" required />
-              </div>
-              <div>
-                <label for="password">Password (optional with a key)</label>
-                <div class="entry">
-                  <input id="password" type="password" autocomplete="new-password" /><button
-                    type="button"
-                    class="icon"
-                    data-reveal="password"
-                    aria-label="Show password"
-                  >
+                <div class="row">
+                  <label for="uuid" id="credLabel">UUID</label>
+                  <input id="uuid" type="password" spellcheck="false" autocomplete="off" />
+                  <button type="button" class="icon" data-reveal="uuid" aria-label="Show UUID">
                     <i data-icon="eye"></i>
                   </button>
                 </div>
-              </div>
-            </div>
-            <div class="block">
-              <label for="privateKey">SSH private key (optional)</label>
-              <textarea id="privateKey" rows="4" placeholder="Paste an OpenSSH private key" spellcheck="false"></textarea>
-            </div>
-            <div class="block">
-              <label for="keyPassphrase">Key passphrase (optional)</label>
-              <input id="keyPassphrase" type="password" autocomplete="new-password" />
-            </div>
-            <div class="block" id="tlsRow">
-              <label for="tls">SSH TLS</label>
-              <div class="select"><select id="tls"><option value="auto">Auto</option><option value="on">On</option><option value="off">Off</option></select></div>
-            </div>
-            <div class="block">
-              <label for="fingerprint">SSH host key fingerprint</label
-              ><input id="fingerprint" placeholder="Blank learns it on the first connection" spellcheck="false" />
-            </div>
-          </div>
-          <div class="block" id="endpointsRow" hidden>
-            <label for="endpoints">Local SOCKS5 endpoints</label
-            ><textarea
-              id="endpoints"
-              rows="3"
-              placeholder="127.0.0.1:1081&#10;127.0.0.1:1082"
-              spellcheck="false"
-              required
-            ></textarea>
-            <p class="hint">One running proxy per line. Each endpoint counts as one session.</p>
-          </div>
-          <div id="sessionRow" class="block">
-            <div class="line">
-              <label for="sessions">Sessions</label
-              ><button class="icon tiny" id="sessionHelp" type="button" aria-label="How sessions work">
-                <i data-icon="circle-question-mark"></i>
-              </button>
-              <div class="stepper">
-                <button class="icon" id="minus" type="button" aria-label="Fewer sessions">
-                  <i data-icon="minus"></i></button
-                ><input id="sessions" type="number" min="1" max="32" value="1" required /><button
-                  class="icon"
-                  id="plus"
-                  type="button"
-                  aria-label="More sessions"
-                >
-                  <i data-icon="plus"></i>
+                <div class="row" id="methodRow" hidden>
+                  <label for="method">Method</label>
+                  <input id="method" spellcheck="false" list="methodList" placeholder="Optional" />
+                </div>
+                <div class="row" id="vmessSecurityRow" hidden>
+                  <label for="vmessSecurity">Security</label>
+                  <input id="vmessSecurity" spellcheck="false" list="vmessSecurityList" placeholder="auto" />
+                </div>
+                <div class="row" id="encryptionRow" hidden>
+                  <label for="encryption">Encryption</label>
+                  <input id="encryption" spellcheck="false" placeholder="Optional · none" />
+                </div>
+                <div class="row" id="flowRow" hidden>
+                  <label for="flow">Flow</label>
+                  <input id="flow" spellcheck="false" placeholder="Optional · xtls-rprx-vision" />
+                </div>
+                <button type="button" class="row linkRow" id="transportRow">
+                  <span class="rowLabel">Transport</span>
+                  <span class="rowValue"><span id="transportValue">websocket</span><i data-icon="chevron-right"></i></span>
+                </button>
+                <button type="button" class="row linkRow" id="tlsRow">
+                  <span class="rowLabel">TLS</span>
+                  <span class="rowValue"><span id="tlsValue">On</span><i data-icon="chevron-right"></i></span>
+                </button>
+                <div class="row switchRow">
+                  <label for="mux">Muxing</label>
+                  <label class="switch"><input type="checkbox" id="mux" checked /><span></span></label>
+                </div>
+                <div class="row switchRow">
+                  <label for="tfo">TCP Fast Open</label>
+                  <label class="switch"><input type="checkbox" id="tfo" /><span></span></label>
+                </div>
+                <button type="button" class="row linkRow" id="udpRow">
+                  <span class="rowLabel">UDP Relay</span>
+                  <span class="rowValue"><span id="udpValue">On</span><i data-icon="chevron-right"></i></span>
                 </button>
               </div>
-            </div>
-            <input id="slider" type="range" min="1" max="32" value="1" aria-label="Number of sessions" />
-            <label class="autoCheck" id="muxRow"
-              ><input type="checkbox" id="mux" checked />Multiplex the sessions into one connection</label
-            >
-            <div class="scale" aria-hidden="true">
-              <span>1</span><span>8</span><span>16</span><span>24</span><span>32</span>
-            </div>
-          </div>
-          <div class="block">
-            <div class="label" id="routingLabel">Routing</div>
-            <div class="choices" role="radiogroup" aria-labelledby="routingLabel">
-              <label
-                ><input type="radio" name="routing" value="proxy" checked /><span
-                  ><i data-icon="cable"></i>Local proxy</span
-                ></label
-              >
-              <label
-                ><input type="radio" name="routing" value="vpn" /><span
-                  ><i data-icon="shield-check"></i><span id="vpnLabel">Windows VPN</span></span
-                ></label
-              >
-            </div>
-            <p class="hint" id="routingHint">Set apps to use the local SOCKS5 address.</p>
-          </div>
-          <details id="advanced">
-            <summary>
-              <i data-icon="sliders-horizontal"></i>Advanced settings<i data-icon="chevron-down"></i>
-            </summary>
-            <div class="block" id="sniRow">
-              <label for="sni">TLS server name (SNI) <small>Optional</small></label
-              ><input id="sni" spellcheck="false" placeholder="Use the original server name" />
-            </div>
-            <div class="block" id="proxyRow">
-              <label for="proxy">Upstream proxy <small>Optional</small></label>
-              <div class="entry">
-                <input
-                  id="proxy"
-                  type="password"
-                  spellcheck="false"
-                  placeholder="http://, https:// or socks5://host:port"
-                /><button type="button" class="icon" data-reveal="proxy" aria-label="Show proxy">
-                  <i data-icon="eye"></i>
+
+              <div class="group" id="sshMain" hidden>
+                <div class="row" id="sshHostRow">
+                  <label for="host">Address</label>
+                  <input id="host" spellcheck="false" placeholder="Server IP or hostname" />
+                </div>
+                <div class="row" id="sshPortRow">
+                  <label for="sshPort">Port</label>
+                  <input id="sshPort" type="number" min="1" max="65535" inputmode="numeric" placeholder="22" />
+                </div>
+                <div class="row">
+                  <label for="username">Username</label>
+                  <input id="username" spellcheck="false" autocomplete="off" />
+                </div>
+                <div class="row">
+                  <label for="password">Password</label>
+                  <input id="password" type="password" autocomplete="new-password" />
+                  <button type="button" class="icon" data-reveal="password" aria-label="Show password">
+                    <i data-icon="eye"></i>
+                  </button>
+                </div>
+                <div class="row">
+                  <label for="fingerprint">Host key</label>
+                  <input id="fingerprint" spellcheck="false" placeholder="SHA256:… (learned if blank)" />
+                </div>
+                <div class="row">
+                  <label for="sniSsh">TLS name</label>
+                  <input id="sniSsh" spellcheck="false" placeholder="Optional SNI" />
+                </div>
+                <button type="button" class="row linkRow" id="transportRowSsh">
+                  <span class="rowLabel">Transport</span>
+                  <span class="rowValue"><span id="transportValueSsh">Direct</span><i data-icon="chevron-right"></i></span>
+                </button>
+                <div class="row stack">
+                  <label for="privateKey">Private key</label>
+                  <textarea id="privateKey" rows="3" spellcheck="false" placeholder="Optional · OpenSSH private key"></textarea>
+                </div>
+                <div class="row">
+                  <label for="keyPassphrase">Passphrase</label>
+                  <input id="keyPassphrase" type="password" autocomplete="new-password" placeholder="Optional" />
+                </div>
+              </div>
+
+              <div class="group" id="slipMain" hidden>
+                <p class="groupNote">
+                  Slipstream reaches a SOCKS5 exit through a DNS tunnel. Open Transport to set the tunnel
+                  domain, resolver and server certificate.
+                </p>
+              </div>
+
+              <div class="group">
+                <div class="row">
+                  <label for="name">Remarks</label>
+                  <input id="name" maxlength="60" placeholder="My server" autocomplete="off" />
+                </div>
+                <div class="row stack">
+                  <div class="line">
+                    <label for="sessions">Sessions</label>
+                    <div class="stepper">
+                      <button class="icon" id="minus" type="button" aria-label="Fewer sessions">
+                        <i data-icon="minus"></i>
+                      </button>
+                      <input id="sessions" type="number" min="1" max="32" value="8" inputmode="numeric" />
+                      <button class="icon" id="plus" type="button" aria-label="More sessions">
+                        <i data-icon="plus"></i>
+                      </button>
+                    </div>
+                  </div>
+                  <input id="slider" type="range" min="1" max="32" value="8" aria-label="Number of sessions" />
+                  <div class="scale" aria-hidden="true">
+                    <span>1</span><span>8</span><span>16</span><span>24</span><span>32</span>
+                  </div>
+                  <p class="hint">
+                    One session carries the first connection; more join as parallel streams need them, up to
+                    this limit.
+                  </p>
+                </div>
+              </div>
+
+              <details id="advanced" class="group advanced">
+                <summary>
+                  <span>Advanced</span><i data-icon="chevron-down"></i>
+                </summary>
+                <div class="row">
+                  <label for="proxy">Upstream proxy</label>
+                  <input id="proxy" type="password" spellcheck="false" placeholder="Optional · http:// or socks5://host:port" />
+                  <button type="button" class="icon" data-reveal="proxy" aria-label="Show proxy">
+                    <i data-icon="eye"></i>
+                  </button>
+                </div>
+                <div class="row stack">
+                  <label for="payload">HTTP payload</label>
+                  <textarea id="payload" rows="3" spellcheck="false" placeholder="Optional · custom upgrade request or headers"></textarea>
+                </div>
+              </details>
+
+              <div class="quickActions" id="quickActions">
+                <button type="button" class="row linkRow" id="shareServer">
+                  <span class="rowLabel"><i data-icon="heart-pulse"></i> Share Server</span>
+                  <i data-icon="chevron-right"></i>
+                </button>
+                <button type="button" class="row linkRow" id="exportProfile">
+                  <span class="rowLabel"><i data-icon="file-down"></i> Export</span>
+                  <span class="rowValue">Link or JSON<i data-icon="chevron-right"></i></span>
                 </button>
               </div>
-            </div>
-            <div class="block" id="payloadRow">
-              <label for="payload">HTTP payload <small>Optional</small></label
-              ><textarea spellcheck="false" id="payload" rows="4"></textarea>
-              <p id="payloadHint" class="hint"></p>
-            </div>
-            <div class="block">
-              <label for="port">Local SOCKS5 port</label
-              ><input id="port" type="number" min="1024" max="65535" value="1080" required />
-            </div>
-          </details>
+            </section>
+
+            <!-- Transport sub-page -->
+            <section id="screenTransport" class="editorScreen" hidden>
+              <div class="editorBar">
+                <button type="button" class="icon" id="transportBack" aria-label="Back">
+                  <i data-icon="chevron-left"></i>
+                </button>
+                <span class="editorTitle">Transport</span>
+                <span class="editorSpacer"></span>
+              </div>
+
+              <div id="xrayTransport">
+                <div class="sectionLabel">Transport</div>
+                <div class="group">
+                  <button type="button" class="row linkRow" id="trNameRow">
+                    <span class="rowLabel">Name</span>
+                    <span class="rowValue"><span id="trNameValue">websocket</span><i data-icon="chevron-right"></i></span>
+                  </button>
+                  <div class="row" id="trHostRow">
+                    <label for="hostHeader">Host</label>
+                    <input id="hostHeader" spellcheck="false" placeholder="Optional" />
+                  </div>
+                  <div class="row" id="trPathRow">
+                    <label for="path">Path</label>
+                    <input id="path" spellcheck="false" placeholder="/" />
+                  </div>
+                  <div class="row" id="trServiceRow" hidden>
+                    <label for="serviceName">Service Name</label>
+                    <input id="serviceName" spellcheck="false" placeholder="Optional" />
+                  </div>
+                  <div class="row switchRow" id="trMultiRow" hidden>
+                    <label for="multi">Multi mode</label>
+                    <label class="switch"><input type="checkbox" id="multi" /><span></span></label>
+                  </div>
+                  <button type="button" class="row linkRow" id="trXhttpModeRow" hidden>
+                    <span class="rowLabel">Mode</span>
+                    <span class="rowValue"><span id="trXhttpModeValue">auto</span><i data-icon="chevron-right"></i></span>
+                  </button>
+                  <div class="row" id="trAuthorityRow" hidden>
+                    <label for="authority">Authority</label>
+                    <input id="authority" spellcheck="false" placeholder="Optional" />
+                  </div>
+                  <button type="button" class="row linkRow" id="trHeaderTypeRow" hidden>
+                    <span class="rowLabel">Header Type</span>
+                    <span class="rowValue"><span id="trHeaderTypeValue">none</span><i data-icon="chevron-right"></i></span>
+                  </button>
+                  <div class="row" id="trSeedRow" hidden>
+                    <label for="seed">Seed</label>
+                    <input id="seed" spellcheck="false" placeholder="Optional" />
+                  </div>
+                  <div class="row" id="trEarlyRow" hidden>
+                    <label for="earlyData">Early Data</label>
+                    <input id="earlyData" type="number" min="0" inputmode="numeric" placeholder="Optional" />
+                  </div>
+                  <div class="row stack" id="trExtraRow" hidden>
+                    <label for="extra">Extra</label>
+                    <textarea id="extra" rows="2" spellcheck="false" placeholder='Optional XHTTP options, e.g. {"scMaxEachPostBytes":"1000000"}'></textarea>
+                  </div>
+                </div>
+              </div>
+
+              <div id="sshTransport" hidden>
+                <div class="sectionLabel">Transport</div>
+                <div class="group">
+                  <button type="button" class="row linkRow" id="sshTrNameRow">
+                    <span class="rowLabel">Name</span>
+                    <span class="rowValue"><span id="sshTrValue">Direct</span><i data-icon="chevron-right"></i></span>
+                  </button>
+                  <button type="button" class="row linkRow" id="sshTlsRow">
+                    <span class="rowLabel">TLS mode</span>
+                    <span class="rowValue"><span id="sshTlsValue">Auto</span><i data-icon="chevron-right"></i></span>
+                  </button>
+                </div>
+              </div>
+
+              <div id="underlayGroup">
+                <div class="sectionLabel">Tunnel underlay</div>
+                <div class="group">
+                  <button type="button" class="row linkRow" id="underlayRow">
+                    <span class="rowLabel">Underlay</span>
+                    <span class="rowValue"><span id="underlayValue">Direct</span><i data-icon="chevron-right"></i></span>
+                  </button>
+                </div>
+              </div>
+
+              <div id="dnsGroup" hidden>
+                <div class="sectionLabel">DNS tunnel</div>
+                <div class="group">
+                  <div class="row">
+                    <label for="ns">Domain</label>
+                    <input id="ns" spellcheck="false" placeholder="t.example.com" />
+                  </div>
+                  <div class="row">
+                    <label for="resolver">Resolvers</label>
+                    <input id="resolver" spellcheck="false" placeholder="IP:port, comma separated" />
+                  </div>
+                  <div class="row" id="keyRow">
+                    <label for="pubkey">Public Key</label>
+                    <input id="pubkey" spellcheck="false" placeholder="64 hex digits" />
+                  </div>
+                  <div class="row stack" id="certRow">
+                    <div class="line">
+                      <label for="cert">Certificate</label>
+                      <label class="accent file" for="certFile">
+                        <i data-icon="folder-open"></i>Load file
+                        <input id="certFile" type="file" accept=".pem,.crt,.cer,.txt" />
+                      </label>
+                    </div>
+                    <textarea id="cert" rows="3" spellcheck="false" placeholder="PEM or base64 DER certificate"></textarea>
+                  </div>
+                </div>
+                <p class="hint" id="resolverHint">
+                  Separate resolvers with commas to rotate them across sessions. SlowDNS also accepts HTTPS
+                  resolver URLs.
+                </p>
+              </div>
+            </section>
+
+            <!-- TLS sub-page -->
+            <section id="screenTLS" class="editorScreen" hidden>
+              <div class="editorBar">
+                <button type="button" class="icon" id="tlsBack" aria-label="Back">
+                  <i data-icon="chevron-left"></i>
+                </button>
+                <span class="editorTitle">TLS</span>
+                <span class="editorSpacer"></span>
+              </div>
+
+              <div class="group">
+                <div class="row switchRow">
+                  <label for="tlsOn">TLS</label>
+                  <label class="switch"><input type="checkbox" id="tlsOn" /><span></span></label>
+                </div>
+              </div>
+
+              <div class="group" id="tlsFields">
+                <div class="row switchRow" id="realityRow">
+                  <label for="realityOn">REALITY</label>
+                  <label class="switch"><input type="checkbox" id="realityOn" /><span></span></label>
+                </div>
+                <div class="row switchRow">
+                  <label for="allowInsecure">Allow Insecure</label>
+                  <label class="switch"><input type="checkbox" id="allowInsecure" /><span></span></label>
+                </div>
+                <div class="row">
+                  <label for="sni">SNI</label>
+                  <input id="sni" spellcheck="false" placeholder="Optional server name" />
+                </div>
+                <div class="row">
+                  <label for="ech">ECH</label>
+                  <input id="ech" spellcheck="false" placeholder="Optional" />
+                </div>
+                <div class="row">
+                  <label for="alpn">ALPN</label>
+                  <input id="alpn" spellcheck="false" placeholder="h2,http/1.1" />
+                </div>
+                <div class="row switchRow">
+                  <label for="http2">HTTP2</label>
+                  <label class="switch"><input type="checkbox" id="http2" /><span></span></label>
+                </div>
+                <p class="hint">Enable HTTP/2 when ALPN negotiation should result in h2.</p>
+                <div class="row">
+                  <label for="fp">Fingerprint</label>
+                  <input id="fp" spellcheck="false" list="fpList" placeholder="Optional · chrome" />
+                </div>
+                <div class="row">
+                  <label for="pbk">Public Key</label>
+                  <input id="pbk" spellcheck="false" placeholder="Optional · XTLS REALITY" />
+                </div>
+                <div class="row">
+                  <label for="sid">Short ID</label>
+                  <input id="sid" spellcheck="false" placeholder="Optional" />
+                </div>
+                <div class="row">
+                  <label for="spx">SpiderX</label>
+                  <input id="spx" spellcheck="false" placeholder="Optional" />
+                </div>
+                <div class="row">
+                  <label for="verifyName">Verify name</label>
+                  <input id="verifyName" spellcheck="false" placeholder="Optional certificate name" />
+                </div>
+              </div>
+
+              <div class="group">
+                <button type="button" class="row linkRow" id="fragmentRow">
+                  <span class="rowLabel">Fragment</span>
+                  <span class="rowValue"><span id="fragmentValue">Off</span><i data-icon="chevron-right"></i></span>
+                </button>
+              </div>
+              <p class="hint">
+                Fragment splits the TLS handshake into pieces. Make sure REALITY keys are filled for XTLS
+                REALITY, or it will not activate.
+              </p>
+            </section>
+          </div>
         </fieldset>
+
         <label class="autoCheck"><input type="checkbox" id="autoPing" disabled />Auto-ping sessions</label>
+        <div id="onlineControls" hidden>
+          <button type="button" class="accent" id="pingSessions">Ping all sessions</button>
+        </div>
         <ol id="lanes" aria-label="Session details" hidden></ol>
         <template id="laneTemplate">
           <li>
@@ -436,71 +489,113 @@
     <footer class="container">
       <span id="activity"></span><span>Ragnar-Rocket <span id="version"></span></span>
     </footer>
+
+    <datalist id="methodList">
+      <option value="aes-128-gcm"></option>
+      <option value="aes-256-gcm"></option>
+      <option value="chacha20-ietf-poly1305"></option>
+      <option value="2022-blake3-aes-128-gcm"></option>
+      <option value="2022-blake3-aes-256-gcm"></option>
+      <option value="2022-blake3-chacha20-poly1305"></option>
+      <option value="xchacha20-ietf-poly1305"></option>
+      <option value="none"></option>
+    </datalist>
+    <datalist id="vmessSecurityList">
+      <option value="auto"></option>
+      <option value="aes-128-gcm"></option>
+      <option value="chacha20-poly1305"></option>
+      <option value="none"></option>
+      <option value="zero"></option>
+    </datalist>
+    <datalist id="fpList">
+      <option value="chrome"></option>
+      <option value="firefox"></option>
+      <option value="safari"></option>
+      <option value="ios"></option>
+      <option value="android"></option>
+      <option value="edge"></option>
+      <option value="360"></option>
+      <option value="qq"></option>
+      <option value="random"></option>
+      <option value="randomized"></option>
+      <option value="unsafe"></option>
+    </datalist>
+
     <div id="notice" hidden>
       <i data-icon="circle-alert"></i><span role="alert" id="message"></span
       ><button class="icon" id="dismiss" aria-label="Dismiss"><i data-icon="x"></i></button>
     </div>
+
+    <dialog id="picker" aria-labelledby="pickerTitle">
+      <div class="heading pickerHead">
+        <button type="button" class="icon" id="pickerClose" aria-label="Close">
+          <i data-icon="chevron-left"></i>
+        </button>
+        <h2 id="pickerTitle"></h2>
+        <span class="editorSpacer"></span>
+      </div>
+      <div id="pickerList" class="pickerList"></div>
+    </dialog>
+
     <dialog id="modal" aria-labelledby="title">
       <div class="heading">
         <h2 id="title"></h2>
         <button id="close" class="icon" aria-label="Close"><i data-icon="x"></i></button>
       </div>
       <div id="library" hidden>
+        <div class="menuActions">
+          <button class="accent" id="libClipboard"><i data-icon="clipboard-paste"></i>Import clipboard</button>
+          <button class="accent" id="libFile"><i data-icon="folder-open"></i>Import file</button>
+          <button class="accent" id="exportAll"><i data-icon="file-down"></i>Export all</button>
+        </div>
         <div id="profileChecks">
           <button class="accent" id="pingProfiles">Ping all profiles</button>
           <p class="hint">Checks the first hop only, without connecting the profile.</p>
         </div>
         <div id="list"></div>
-        <button class="primary" id="new"><i data-icon="plus"></i>New connection</button>
+        <button class="primary" id="new"><i data-icon="plus"></i>New configuration</button>
       </div>
-      <form id="saveForm" hidden>
-        <label for="name">Profile name</label
-        ><input id="name" maxlength="40" placeholder="My server" required autocomplete="off" />
-        <p class="hint" id="saveHint">
-          Saved on this PC, encrypted for your Windows account. Includes any link and password you
-          entered.
-        </p>
-        <button class="primary" id="saveButton">Save profile</button>
-      </form>
       <div id="guide" hidden>
         <img src="logo.png" alt="Ragnar-Rocket" />
         <h3 id="guideTitle">Connect your PC</h3>
         <p>
-          Select Xray and paste a share link, or choose SSH and enter your account details. Get the SSH
-          host fingerprint from your server administrator.
+          Add a configuration manually or import from your clipboard, then edit every field in the grouped
+          form. Ragnar-Rocket starts empty and routes all apps through the VPN.
         </p>
+        <h3>Transports and TLS</h3>
         <p>
-          Xray connects to the remote server when an app sends traffic. A ready proxy or running adapter
-          means the local service started.
-        </p>
-        <h3>DNS transports</h3>
-        <p>
-          SlowDNS needs a delegated domain, public key, resolver and SSH login. Slipstream needs a
-          domain, resolver and server certificate. Both require a matching server. For Xray, select the
-          transport under Xray. For Slipstream alone, choose SOCKS5.
+          Open Transport to choose the transport, host, path and the tunnel underlay. Open TLS for SNI,
+          fingerprint, REALITY and other certificate options. Supported Xray transports are TCP, WebSocket,
+          gRPC, XHTTP, HTTPUpgrade, KCP and HTTP header. H2 and QUIC are read from imports but Xray no longer
+          offers them.
         </p>
         <h3>Sessions</h3>
         <p>
-          Start with one. Additional sessions distribute separate TCP connections. They use more
-          resources and count toward your server limits. A single download stream stays on one session.
-          If a session drops, it reconnects independently. Streams on that session may need to reconnect.
-        </p>
-        <p>
-          Ping a session to check its latency or turn on auto-ping for regular checks. Xray pings use connectivitycheck.gstatic.com through the session. Green is below
-          180 ms, amber is 180–399 ms, and red is 400 ms or more or a timeout.
+          One session carries the first connection and more join on demand up to your chosen limit. A
+          stalled session is skipped as soon as the next one answers, and a failed stream is moved to a
+          standby session.
         </p>
         <h3>UDP and DNS</h3>
         <p>
-          UDP calls and QUIC need a compatible direct Xray or SOCKS5 exit. SSH, SlowDNS and
-          Slipstream are TCP only, even with Xray. VPN mode captures DNS on port 53 and in
-          198.19.0.0/16. Port 853 is blocked for both TCP and UDP.
+          UDP calls and QUIC need a compatible direct Xray or SOCKS5 exit. SSH, SlowDNS and Slipstream are
+          TCP only, even with Xray. The VPN captures DNS on port 53 and in 198.19.0.0/16. Port 853 is
+          blocked for both TCP and UDP.
         </p>
         <h3>Routing</h3>
         <p id="routeGuide">
-          Local proxy works with apps configured for SOCKS5. To route Windows traffic, run
-          Ragnar-Rocket as administrator and select Windows VPN. Keep
-          this window open while connected.
+          The VPN routes every app on Windows. Run Ragnar-Rocket as administrator to create the adapter and
+          keep this window open while connected.
         </p>
+      </div>
+      <div id="exportBox" hidden>
+        <p class="hint" id="exportHint"></p>
+        <div class="exportButtons">
+          <button type="button" class="accent" id="exportCopyLink">Copy link</button>
+          <button type="button" class="accent" id="exportCopyJson">Copy JSON</button>
+          <button type="button" class="accent" id="exportSave"><i data-icon="file-down"></i>Save file</button>
+        </div>
+        <textarea id="exportText" rows="8" readonly spellcheck="false"></textarea>
+        <p class="hint" id="exportNote"></p>
       </div>
       <div id="confirm" hidden>
         <p id="prompt"></p>
@@ -508,5 +603,7 @@
       </div>
       <p id="dialogError" role="alert" hidden></p>
     </dialog>
+
+    <input type="file" id="importFile" accept=".json,.txt,application/json,text/plain" hidden />
   </body>
 </html>

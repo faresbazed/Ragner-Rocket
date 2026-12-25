@@ -243,10 +243,31 @@ func (s *Server) associate(parent context.Context, c net.Conn, source string) {
 		return
 	}
 	start := int((s.next.Add(1) - 1) % uint64(len(lanes)))
+	// Prefer the session carrying the fewest UDP associations, keeping the
+	// rotating start index for ties, so calls spread like TCP streams do.
+	ordered := make([]UDPLane, 0, len(lanes))
+	used := make([]bool, len(lanes))
+	for len(ordered) < len(lanes) {
+		best, bestLoad := -1, int64(0)
+		for i := range lanes {
+			j := (start + i) % len(lanes)
+			if used[j] {
+				continue
+			}
+			load := int64(0)
+			if lanes[j].Active != nil {
+				load = lanes[j].Active.Load()
+			}
+			if best < 0 || load < bestLoad {
+				best, bestLoad = j, load
+			}
+		}
+		used[best] = true
+		ordered = append(ordered, lanes[best])
+	}
 	setup, finish := context.WithTimeout(parent, 8*time.Second)
 	defer finish()
-	for i := range lanes {
-		lane := lanes[(start+i)%len(lanes)]
+	for _, lane := range ordered {
 		if setup.Err() != nil {
 			break
 		}

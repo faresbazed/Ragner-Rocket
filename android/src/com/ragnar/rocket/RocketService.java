@@ -29,13 +29,11 @@ public final class RocketService extends VpnService {
     // through a start intent, saved instance state or a notification.
     static final class Connection {
         final JSONObject profile;
-        final boolean vpn;
         String state = "starting";
         long started;
         boolean cancelled;
         Connection(JSONObject profile) {
             this.profile = profile;
-            vpn = profile.optBoolean("vpn");
         }
     }
 
@@ -59,7 +57,7 @@ public final class RocketService extends VpnService {
         JSONObject stats = online ? stats() : new JSONObject().put("up", 0).put("down", 0).put("active", 0);
         return new JSONObject().put("state", c == null ? "idle" : c.state)
             .put("mode", p.optString("mode")).put("port", p.optInt("port"))
-            .put("sessions", p.optInt("sessions")).put("vpn", p.optBoolean("vpn"))
+            .put("sessions", p.optInt("sessions")).put("vpn", true)
             .put("seconds", online ? (SystemClock.elapsedRealtime() - c.started) / 1000 : 0)
             .put("version", version).put("error", problem).put("stats", stats)
             .put("active", c == null ? "" : p.optString("id"));
@@ -124,7 +122,7 @@ public final class RocketService extends VpnService {
             byte[] cfg = new JSONObject().put("profile", c.profile).put("engines", getApplicationInfo().nativeLibraryDir)
                 .put("cache", getCacheDir().getAbsolutePath()).toString().getBytes(StandardCharsets.UTF_8);
             byte[] err = Native.start(cfg);
-            if (err == null && c.vpn) {
+            if (err == null) {
                 synchronized (RocketService.class) { if (c.cancelled) return; }
                 // Excluding this UID also keeps Xray and the DNS helpers on the
                 // underlying network when the default routes enter the VPN.
@@ -147,7 +145,7 @@ public final class RocketService extends VpnService {
                 c.started = SystemClock.elapsedRealtime();
                 c.state = "online";
                 getSystemService(NotificationManager.class).notify(NOTIFICATION,
-                    notification(c.vpn ? "Android VPN running" : "Local SOCKS5 proxy running"));
+                    notification("VPN running"));
             }
             while (stats().getBoolean("running")) Thread.sleep(300);
             message = "The tunnel stopped. Check your network and reconnect.";

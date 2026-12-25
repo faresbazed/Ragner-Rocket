@@ -30,11 +30,25 @@ type Stats struct {
 	Running bool  `json:"running"`
 }
 
+// Lane is one usable session and what the distributor needs to choose it.
+// Load reports the number of streams active on the session right now (nil
+// means unknown); Failed is told when a dial attempt on this lane fails or
+// times out, so the owner can probe it without waiting for the next tick.
+type Lane struct {
+	Dial   Dial
+	Load   func() int
+	Failed func()
+}
+
+// hedgeDelay is how long the first session gets to answer before the next
+// session is tried in parallel. It is a variable so tests can shorten it.
+var hedgeDelay = 1200 * time.Millisecond
+
 type Server struct {
 	Sessions []string // legacy CLI
 	Lanes    []Dial
 	// LiveLanes snapshots ready sessions for a new connection only.
-	LiveLanes func() []Dial
+	LiveLanes func() []Lane
 	// UDPLanes is nil for TCP-only profiles and fixed forwarders.
 	UDPLanes         func() []UDPLane
 	next             atomic.Uint64
@@ -90,7 +104,7 @@ func (s *Server) serve(ctx context.Context, ln net.Listener, target string) erro
 			go func() {
 				defer wg.Done()
 				defer func() { <-slots }()
-				s.handle(ctx, c, lanes, target)
+				s.handle(ctx, c, toLanes(lanes), target)
 			}()
 		default:
 			c.Close()
@@ -98,7 +112,15 @@ func (s *Server) serve(ctx context.Context, ln net.Listener, target string) erro
 	}
 }
 
-func (s *Server) handle(ctx context.Context, c net.Conn, lanes []Dial, target string) {
+func toLanes(dials []Dial) []Lane {
+	lanes := make([]Lane, len(dials))
+	for i, d := range dials {
+		lanes[i] = Lane{Dial: d}
+	}
+	return lanes
+}
+
+func (s *Server) handle(ctx context.Context, c net.Conn, lanes []Lane, target string) {
 	defer c.Close()
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
@@ -136,21 +158,7 @@ func (s *Server) handle(ctx context.Context, c net.Conn, lanes []Dial, target st
 	// Increment once per application stream, even when other goroutines
 	// are failing over concurrently; never retry after forwarding bytes.
 	start := int((s.next.Add(1) - 1) % uint64(len(lanes)))
-	overall, finish := context.WithTimeout(ctx, 30*time.Second)
-	var upstream net.Conn
-	for i := range lanes {
-		if overall.Err() != nil {
-			break
-		}
-		attempt, cancel := context.WithTimeout(overall, 15*time.Second)
-		conn, err := lanes[(start+i)%len(lanes)](attempt, addr)
-		cancel()
-		if err == nil {
-			upstream = conn
-			break
-		}
-	}
-	finish()
+	upstream := dialLanes(ctx, rank(lanes, start), addr)
 	c.SetDeadline(time.Time{})
 	if upstream == nil {
 		if target == "" {
@@ -181,6 +189,102 @@ func (s *Server) handle(ctx context.Context, c net.Conn, lanes []Dial, target st
 	}()
 	relay(c, upstream, &s.down)
 	<-done
+}
+
+// rank orders the lanes for one stream: least loaded first, with the rotating
+// start index breaking ties. A session carrying a large transfer stops being
+// picked for every new stream while its siblings sit empty.
+func rank(lanes []Lane, start int) []Lane {
+	ordered := make([]Lane, 0, len(lanes))
+	used := make([]bool, len(lanes))
+	for len(ordered) < len(lanes) {
+		best, bestLoad := -1, 0
+		for i := range lanes {
+			j := (start + i) % len(lanes)
+			if used[j] {
+				continue
+			}
+			load := 0
+			if lanes[j].Load != nil {
+				load = lanes[j].Load()
+			}
+			if best < 0 || load < bestLoad {
+				best, bestLoad = j, load
+			}
+		}
+		used[best] = true
+		ordered = append(ordered, lanes[best])
+	}
+	return ordered
+}
+
+// dialLanes starts on the best session and, if it has not answered after
+// hedgeDelay, starts the next session in parallel. The first connection to
+// succeed wins and the rest are cancelled; a failed attempt moves on at once.
+// A session that has gone silent therefore costs a stream one hedge delay
+// instead of the whole dial timeout.
+func dialLanes(ctx context.Context, lanes []Lane, addr string) net.Conn {
+	overall, finish := context.WithTimeout(ctx, 30*time.Second)
+	defer finish()
+	results := make(chan net.Conn, len(lanes))
+	cancels := make([]context.CancelFunc, len(lanes))
+	started, pending := 0, 0
+	start := func() {
+		i := started
+		started++
+		pending++
+		attempt, cancel := context.WithTimeout(overall, 15*time.Second)
+		cancels[i] = cancel
+		go func() {
+			conn, err := lanes[i].Dial(attempt, addr)
+			if err != nil {
+				// Cancelling a hedged attempt after another lane won is not a
+				// failure of this lane, so it must not trigger a reconnect.
+				if !errors.Is(attempt.Err(), context.Canceled) && lanes[i].Failed != nil {
+					lanes[i].Failed()
+				}
+				cancel()
+				results <- nil
+				return
+			}
+			cancel()
+			results <- conn
+		}()
+	}
+	start()
+	hedge := time.NewTicker(hedgeDelay)
+	defer hedge.Stop()
+	for pending > 0 {
+		var tick <-chan time.Time
+		if started < len(lanes) {
+			tick = hedge.C
+		}
+		select {
+		case <-overall.Done():
+			for _, c := range cancels {
+				if c != nil {
+					c()
+				}
+			}
+			return nil
+		case <-tick:
+			start()
+		case conn := <-results:
+			pending--
+			if conn != nil {
+				for _, c := range cancels {
+					if c != nil {
+						c()
+					}
+				}
+				return conn
+			}
+			if pending == 0 && started < len(lanes) {
+				start()
+			}
+		}
+	}
+	return nil
 }
 
 type counter struct {

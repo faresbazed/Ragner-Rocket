@@ -37,6 +37,22 @@ JNIEXPORT jlong JNICALL METHOD(pingProfile)(JNIEnv *env, jclass type, jbyteArray
     (*env)->ReleaseByteArrayElements(env, cfg, data, JNI_ABORT);
     return ms;
 }
+JNIEXPORT jbyteArray JNICALL METHOD(importProfiles)(JNIEnv *env, jclass type, jbyteArray cfg) {
+    jsize n = (*env)->GetArrayLength(env, cfg);
+    jbyte *data = (*env)->GetByteArrayElements(env, cfg, NULL);
+    if (!data) return NULL;
+    char *replyJson = RRImport(data, n);
+    (*env)->ReleaseByteArrayElements(env, cfg, data, JNI_ABORT);
+    return reply(env, replyJson);
+}
+JNIEXPORT jbyteArray JNICALL METHOD(exportProfile)(JNIEnv *env, jclass type, jbyteArray cfg) {
+    jsize n = (*env)->GetArrayLength(env, cfg);
+    jbyte *data = (*env)->GetByteArrayElements(env, cfg, NULL);
+    if (!data) return NULL;
+    char *replyJson = RRExport(data, n);
+    (*env)->ReleaseByteArrayElements(env, cfg, data, JNI_ABORT);
+    return reply(env, replyJson);
+}
 JNIEXPORT jbyteArray JNICALL METHOD(stats)(JNIEnv *env, jclass type) { return reply(env, RRStats()); }
 JNIEXPORT void JNICALL METHOD(cancel)(JNIEnv *env, jclass type) { RRCancel(); }
 JNIEXPORT void JNICALL METHOD(end)(JNIEnv *env, jclass type) { RREnd(); }

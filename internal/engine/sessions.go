@@ -35,8 +35,14 @@ type Run struct {
 	*scope
 	server   aggregate.Server
 	lanes    []*session
+	port     int
+	woken    atomic.Int32
 	autoPing atomic.Bool
 }
+
+// Port is the internal loopback SOCKS5 bridge port the VPN adapter forwards
+// to. It is chosen automatically when the profile does not name one.
+func (r *Run) Port() int { return r.port }
 
 type laneRun struct {
 	*scope
@@ -66,6 +72,7 @@ func (r *laneRun) diagnostic() string {
 
 // A session retains its identity and counters across attempts. Only the
 // supervisor for this session may publish or retire the current dialer.
+// Sessions beyond the first stay on standby until traffic needs them.
 type session struct {
 	mu               sync.Mutex
 	id               int
@@ -75,8 +82,29 @@ type session struct {
 	current          aggregate.Dial
 	udp              *aggregate.UDPLane
 	manual           chan struct{}
+	nudge            chan struct{}
+	start            chan struct{}
+	woken            atomic.Bool
 	up, down, active atomic.Int64
 	hostKey          atomic.Value
+}
+
+// wake lets a standby session begin its first connection attempt.
+func (s *session) wake() bool {
+	if !s.woken.CompareAndSwap(false, true) {
+		return false
+	}
+	close(s.start)
+	return true
+}
+
+// noteFailure wakes the health monitor early when a stream could not be
+// dialed through this session.
+func (s *session) noteFailure() {
+	select {
+	case s.nudge <- struct{}{}:
+	default:
+	}
 }
 
 // learnedHostKey is the SSH key the current generation was given, kept on the
@@ -94,6 +122,7 @@ type Stats struct {
 	Lanes        []LaneStats `json:"lanes"`
 	Online       int         `json:"online"`
 	Reconnecting int         `json:"reconnecting"`
+	Standby      int         `json:"standby"`
 	AutoPing     bool        `json:"autoPing"`
 }
 type LaneStats struct {
@@ -123,6 +152,8 @@ func (r *Run) Stats() Stats {
 			st.Online++
 		case "reconnecting":
 			st.Reconnecting++
+		case "standby":
+			st.Standby++
 		}
 		st.Up += l.Up
 		st.Down += l.Down
@@ -131,20 +162,78 @@ func (r *Run) Stats() Stats {
 	}
 	return st
 }
-func (r *Run) liveLanes() []aggregate.Dial {
-	live := make([]aggregate.Dial, 0, len(r.lanes))
+
+// liveLanes is asked for the sessions able to take a new stream. Every call
+// also lets the pool widen to match the traffic it is carrying, the way the
+// fast tunnel clients do: one session carries the first stream and more join
+// as parallel streams arrive, up to the configured count.
+func (r *Run) liveLanes() []aggregate.Lane {
+	r.ensureWidth()
+	live := make([]aggregate.Lane, 0, len(r.lanes))
 	for _, s := range r.lanes {
 		s.mu.Lock()
 		if s.current != nil {
-			live = append(live, s.current)
+			live = append(live, aggregate.Lane{Dial: s.current, Load: func() int { return int(s.active.Load()) }, Failed: s.noteFailure})
 		}
 		s.mu.Unlock()
 	}
 	return live
 }
 
+// ensureWidth wakes standby sessions until there is at least one per active
+// stream (or, while nothing is online, at least one more candidate).
+func (r *Run) ensureWidth() {
+	if len(r.lanes) < 2 {
+		return
+	}
+	active, online, woken := 0, 0, int(r.woken.Load())
+	for _, s := range r.lanes {
+		active += int(s.active.Load())
+		s.mu.Lock()
+		st := s.state
+		s.mu.Unlock()
+		if st == "online" {
+			online++
+		}
+	}
+	want := active + 1
+	if online == 0 {
+		want = woken + 1
+	}
+	if want > len(r.lanes) {
+		want = len(r.lanes)
+	}
+	for _, s := range r.lanes {
+		if woken >= want {
+			break
+		}
+		if r.wake(s) {
+			woken++
+		}
+	}
+}
+
+func (r *Run) wake(s *session) bool {
+	if s.wake() {
+		r.woken.Add(1)
+		return true
+	}
+	return false
+}
+
+// wakeNext brings in the next standby session, if any is left.
+func (r *Run) wakeNext() bool {
+	for _, s := range r.lanes {
+		if r.wake(s) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Run) UDPEnabled() bool { return r.server.UDPLanes != nil }
 func (r *Run) liveUDPLanes() []aggregate.UDPLane {
+	r.ensureWidth()
 	live := make([]aggregate.UDPLane, 0, len(r.lanes))
 	for _, s := range r.lanes {
 		s.mu.Lock()
@@ -214,35 +303,38 @@ func (r *Run) startSessions(q plan, certPath string) error {
 	r.lanes = make([]*session, q.Sessions)
 	for i := range r.lanes {
 		lanePlan, label := q.forSession(i)
-		s := &session{id: i + 1, state: "starting", resolver: label, manual: make(chan struct{}, 1)}
+		s := &session{id: i + 1, state: "standby", resolver: label, manual: make(chan struct{}, 1), nudge: make(chan struct{}, 1), start: make(chan struct{})}
 		r.lanes[i] = s
 		r.wg.Go(func() { s.supervise(r, lanePlan, certPath, first, signalReady) })
 	}
-	// Give fast peers time to join the first round, but don't let a stalled
-	// resolver block a healthy session for the entire startup timeout.
-	var grace <-chan time.Time
+	// Connect with the first session straight away. More sessions join on
+	// demand, or as soon as this one fails, instead of making startup wait
+	// for every server handshake.
+	r.wake(r.lanes[0])
 	var firstError error
-	for remaining := q.Sessions; remaining > 0; {
+	reported := 0
+	for {
 		select {
 		case <-r.Done():
 			return r.ctx.Err()
 		case <-ready:
-			// A fast retry may become ready before a slow peer's initial attempt.
-			ready = nil
-			grace = time.After(350 * time.Millisecond)
+			return r.ctx.Err()
 		case err := <-first:
-			remaining--
-			if err != nil && firstError == nil {
+			reported++
+			if err == nil {
+				return r.ctx.Err()
+			}
+			if firstError == nil {
 				firstError = err
 			}
-		case <-grace:
-			return r.ctx.Err()
+			// Every session that was tried has failed and no standby is left.
+			if reported >= int(r.woken.Load()) && r.Stats().Online == 0 {
+				if !r.wakeNext() {
+					return firstError
+				}
+			}
 		}
 	}
-	if r.Stats().Online == 0 && grace == nil {
-		return firstError
-	}
-	return r.ctx.Err()
 }
 
 func (s *session) publish(state string, dial aggregate.Dial, lane *laneRun) {
@@ -265,7 +357,12 @@ func (s *session) publish(state string, dial aggregate.Dial, lane *laneRun) {
 }
 func (s *session) supervise(r *Run, q plan, certPath string, first chan<- error, signalReady func()) {
 	defer s.publish("stopped", nil, nil)
-	backoff := time.Second
+	select {
+	case <-s.start:
+	case <-r.Done():
+		return
+	}
+	backoff := 500 * time.Millisecond
 	for r.ctx.Err() == nil {
 		lane := &laneRun{scope: newScope(r.ctx)}
 		ctx, cancel := context.WithTimeout(lane.ctx, 50*time.Second)
@@ -282,6 +379,8 @@ func (s *session) supervise(r *Run, q plan, certPath string, first chan<- error,
 			}
 		} else {
 			s.publish("reconnecting", nil, nil)
+			// Replace the lost capacity from a standby session right away.
+			r.wakeNext()
 		}
 		if first != nil {
 			if err != nil {
@@ -295,7 +394,7 @@ func (s *session) supervise(r *Run, q plan, certPath string, first chan<- error,
 			s.monitor(r, lane)
 			s.publish("reconnecting", nil, nil)
 			if time.Since(started) >= time.Minute {
-				backoff = time.Second
+				backoff = 500 * time.Millisecond
 			}
 		}
 		// Reap this generation before starting another on the same slot.
@@ -305,12 +404,12 @@ func (s *session) supervise(r *Run, q plan, certPath string, first chan<- error,
 			return
 		case <-time.After(backoff + rand.N(backoff/5)):
 		}
-		backoff = min(25*time.Second, 2*backoff)
+		backoff = min(15*time.Second, 2*backoff)
 	}
 }
 
 func (s *session) monitor(r *Run, lane *laneRun) {
-	health := time.NewTicker(25 * time.Second)
+	health := time.NewTicker(20 * time.Second)
 	auto := time.NewTicker(15 * time.Second)
 	defer health.Stop()
 	defer auto.Stop()
@@ -321,6 +420,10 @@ func (s *session) monitor(r *Run, lane *laneRun) {
 		select {
 		case <-lane.Done():
 			return
+		case <-s.nudge:
+			// A stream just failed on this session; check it now instead of
+			// waiting for the next scheduled tick.
+			measure = false
 		case <-health.C:
 			measure = false
 		case <-auto.C:
@@ -370,6 +473,11 @@ func (s *session) track(lifetime context.Context, dial aggregate.Dial) aggregate
 		stop()
 		cancel()
 		if err != nil {
+			// A hedged dial cancelled because a sibling won is not this
+			// session's failure; a real error or timeout is.
+			if lifetime.Err() == nil && !errors.Is(err, context.Canceled) {
+				s.noteFailure()
+			}
 			return nil, err
 		}
 		if err = lifetime.Err(); err != nil {

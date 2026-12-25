@@ -1,4 +1,5 @@
-// Package engine starts the transports for one local SOCKS5 proxy.
+// Package engine starts the transports behind the internal loopback bridge
+// that the VPN adapter forwards traffic to.
 package engine
 
 import (
@@ -20,54 +21,67 @@ import (
 )
 
 type Profile struct {
-	Name          string   `json:"name"`
-	Mode          string   `json:"mode"`
-	Port          int      `json:"port"`
-	Sessions      int      `json:"sessions"`
-	AutoPing      bool     `json:"autoPing"`
-	Link          string   `json:"link"`
-	NS            string   `json:"ns"`
-	Pubkey        string   `json:"pubkey"`
-	Resolver      string   `json:"resolver"`
-	Cert          string   `json:"cert"`
-	Host          string   `json:"host"`
-	SSHPort       int      `json:"sshPort"`
-	Username      string   `json:"username"`
-	Password      string   `json:"password"`
-	PrivateKey    string   `json:"privateKey"`
-	KeyPassphrase string   `json:"keyPassphrase"`
-	TLS           string   `json:"tls"`
-	Fingerprint   string   `json:"fingerprint"`
-	SNI           string   `json:"sni"`
-	Payload       string   `json:"payload"`
-	Proxy         string   `json:"proxy"`
-	Endpoints     []string `json:"endpoints"`
+	Name          string `json:"name"`
+	Mode          string `json:"mode"`
+	Port          int    `json:"port"`
+	Sessions      int    `json:"sessions"`
+	AutoPing      bool   `json:"autoPing"`
+	Link          string `json:"link"`
+	NS            string `json:"ns"`
+	Pubkey        string `json:"pubkey"`
+	Resolver      string `json:"resolver"`
+	Cert          string `json:"cert"`
+	Host          string `json:"host"`
+	SSHPort       int    `json:"sshPort"`
+	Username      string `json:"username"`
+	Password      string `json:"password"`
+	PrivateKey    string `json:"privateKey"`
+	KeyPassphrase string `json:"keyPassphrase"`
+	TLS           string `json:"tls"`
+	Fingerprint   string `json:"fingerprint"`
+	SNI           string `json:"sni"`
+	Payload       string `json:"payload"`
+	Proxy         string `json:"proxy"`
 
 	// Manual Xray fields. A profile can be built without a share link, and
 	// every field here overrides the same value parsed from one. They are
 	// passed through exactly as entered: a server name that does not match
 	// the certificate is a deliberate choice, not a mistake to correct.
-	Proto       string `json:"proto"`
-	ServerHost  string `json:"serverHost"`
-	ServerPort  int    `json:"serverPort"`
-	UUID        string `json:"uuid"`
-	Encryption  string `json:"encryption"`
-	Network     string `json:"network"`
-	Path        string `json:"path"`
-	HostHeader  string `json:"hostHeader"`
-	Security    string `json:"security"`
-	ALPN        string `json:"alpn"`
-	FP          string `json:"fp"`
-	Flow        string `json:"flow"`
-	ServiceName string `json:"serviceName"`
-	PBK         string `json:"pbk"`
-	SID         string `json:"sid"`
-	SPX         string `json:"spx"`
-	VerifyName  string `json:"verifyName"`
+	Proto         string `json:"proto"`
+	ServerHost    string `json:"serverHost"`
+	ServerPort    int    `json:"serverPort"`
+	UUID          string `json:"uuid"`
+	Method        string `json:"method"`
+	Encryption    string `json:"encryption"`
+	Network       string `json:"network"`
+	Path          string `json:"path"`
+	HostHeader    string `json:"hostHeader"`
+	Authority     string `json:"authority"`
+	Security      string `json:"security"`
+	ALPN          string `json:"alpn"`
+	FP            string `json:"fp"`
+	Flow          string `json:"flow"`
+	ServiceName   string `json:"serviceName"`
+	XHTTPMode     string `json:"xhttpMode"`
+	Multi         bool   `json:"multi"`
+	HeaderType    string `json:"headerType"`
+	Seed          string `json:"seed"`
+	Extra         string `json:"extra"`
+	VMessSecurity string `json:"vmessSecurity"`
+	PBK           string `json:"pbk"`
+	SID           string `json:"sid"`
+	SPX           string `json:"spx"`
+	VerifyName    string `json:"verifyName"`
 	// Mux carries every session as a stream inside one connection instead of
 	// opening one connection per session.
-	Mux           bool `json:"mux"`
-	AllowInsecure bool `json:"allowInsecure"`
+	Mux           bool   `json:"mux"`
+	AllowInsecure bool   `json:"allowInsecure"`
+	TFO           bool   `json:"tfo"`
+	UDPRelay      string `json:"udpRelay"`
+	ECH           string `json:"ech"`
+	HTTP2         bool   `json:"http2"`
+	Fragment      string `json:"fragment"`
+	EarlyData     int    `json:"earlyData"`
 }
 
 // UpstreamHosts returns only the first hop resolved on this machine. The VPN
@@ -146,9 +160,10 @@ type plan struct {
 // SSH or DNS profile into a UDP-capable session. Native SOCKS and
 // Shadowsocks datagrams also cannot traverse a TCP-only forwarder.
 func (q plan) allowsUDP() bool {
+	if strings.EqualFold(q.UDPRelay, "off") {
+		return false
+	}
 	switch q.Mode {
-	case "local":
-		return q.proxy == nil
 	case "xray":
 		switch q.peer.protocol {
 		case "http":
@@ -164,18 +179,10 @@ func (q plan) allowsUDP() bool {
 
 func prepare(p Profile) (plan, error) {
 	q := plan{Profile: p}
-	if !validPort(p.Port) {
+	if p.Port != 0 && !validPort(p.Port) {
 		return q, errors.New("choose a local port from 1 to 65535")
 	}
 	switch p.Mode {
-	case "local":
-		q.Sessions = len(p.Endpoints)
-		for _, ep := range p.Endpoints {
-			host, port, _ := net.SplitHostPort(ep)
-			if !validEndpoint(ep) || !(net.ParseIP(host).IsLoopback() || strings.EqualFold(host, "localhost")) || port == strconv.Itoa(p.Port) {
-				return q, errors.New("local SOCKS endpoints must use a loopback IP and a different port")
-			}
-		}
 	case "ssh", "tls", "ws":
 		q.ssh = true
 	case "slipstream-ssh":
@@ -218,6 +225,12 @@ func prepare(p Profile) (plan, error) {
 	}
 	if p.TLS != "" && p.TLS != "auto" && p.TLS != "on" && p.TLS != "off" {
 		return q, errors.New("choose SSH TLS auto, on, or off")
+	}
+	if p.UDPRelay != "" && !strings.EqualFold(p.UDPRelay, "on") && !strings.EqualFold(p.UDPRelay, "off") {
+		return q, errors.New("choose UDP relay on or off")
+	}
+	if p.Fragment != "" && p.Fragment != "off" && p.Fragment != "tlshello" {
+		return q, errors.New("choose fragment off or tlshello")
 	}
 	if q.ssh {
 		if p.Username == "" || p.Password == "" && p.PrivateKey == "" {
@@ -323,9 +336,9 @@ func Start(ctx context.Context, p Profile) (*Run, error) {
 	}
 	ln, err := listen(p.Port)
 	if err != nil {
-		return nil, fmt.Errorf("local port %d is unavailable", p.Port)
+		return nil, errors.New("the internal bridge port is unavailable")
 	}
-	r := &Run{scope: newScope(ctx)}
+	r := &Run{scope: newScope(ctx), port: ln.Addr().(*net.TCPAddr).Port}
 	var certPath string
 	if q.slip {
 		// The CLI accepts the public server certificate only as a file. Re-encode
@@ -360,16 +373,6 @@ func Start(ctx context.Context, p Profile) (*Run, error) {
 
 func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string) (aggregate.Dial, error) {
 	dial := aggregate.Dial(aggregate.Direct)
-	if q.Mode == "local" {
-		r.health = socksProbe(q.Endpoints[i])
-		if q.allowsUDP() {
-			r.udpEndpoint = q.Endpoints[i]
-		}
-		if err := r.health(ctx); err != nil {
-			return nil, errors.New("local SOCKS5 endpoint unavailable")
-		}
-		dial = aggregate.SOCKS(dial, q.Endpoints[i], "", "")
-	}
 	var endpoint string
 	var err error
 	if q.dns || q.slip {
@@ -426,7 +429,7 @@ func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string)
 			relay = local(ln.Addr().(*net.TCPAddr).Port)
 		}
 		// Xray would reject a certificate the profile cannot accept only after
-		// the local proxy is already up, which looks like a working connection.
+		// the internal bridge is already up, which looks like a working connection.
 		// Check the certificate first so the real reason is reported.
 		if i == 0 && q.proxy == nil && !q.dns && !q.slip {
 			if e := checkCertificate(ctx, q.peer); e != nil {

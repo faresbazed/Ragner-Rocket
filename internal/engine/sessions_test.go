@@ -2,16 +2,96 @@ package engine
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/faresbazed/Ragner-Rocket/internal/aggregate"
+	"golang.org/x/crypto/ssh"
 )
+
+// sshLaneServer accepts SSH logins and echoes data on each forwarded channel,
+// announcing which login carries the channel with a leading id byte.
+type sshLaneServer struct {
+	ln     net.Listener
+	signer ssh.Signer
+	logins atomic.Int32
+	reject atomic.Int32
+}
+
+func newSSHLaneServer(t *testing.T) *sshLaneServer {
+	t.Helper()
+	ln := newListener(t)
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &sshLaneServer{ln: ln, signer: signer}
+	cfg := &ssh.ServerConfig{PasswordCallback: func(meta ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+		if meta.User() != "demo" || string(pass) != "demo" {
+			return nil, errors.New("wrong account")
+		}
+		n := f.logins.Add(1)
+		if n <= f.reject.Load() {
+			return nil, errors.New("login refused")
+		}
+		return nil, nil
+	}}
+	cfg.AddHostKey(signer)
+	go func() {
+		for {
+			raw, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer raw.Close()
+				conn, chans, reqs, err := ssh.NewServerConn(raw, cfg)
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				login := byte(f.logins.Load())
+				go ssh.DiscardRequests(reqs)
+				for ch := range chans {
+					if ch.ChannelType() != "direct-tcpip" {
+						ch.Reject(ssh.Prohibited, "unexpected channel")
+						continue
+					}
+					stream, requests, err := ch.Accept()
+					if err != nil {
+						return
+					}
+					go ssh.DiscardRequests(requests)
+					go func() {
+						defer stream.Close()
+						if _, err := stream.Write([]byte{login}); err != nil {
+							return
+						}
+						io.Copy(stream, stream)
+					}()
+				}
+			}()
+		}
+	}()
+	return f
+}
+
+func (f *sshLaneServer) profile(t *testing.T, sessions int) Profile {
+	t.Helper()
+	return Profile{Mode: "ssh", Sessions: sessions, Port: freePort(t), Username: "demo", Password: "demo", Host: "127.0.0.1", SSHPort: portOf(f.ln), Fingerprint: ssh.FingerprintSHA256(f.signer.PublicKey())}
+}
 
 func TestResolverRotation(t *testing.T) {
 	list, err := parseResolvers("127.0.0.1, https://resolver.example.org/dns-query, [::1]:5353", true)
@@ -98,32 +178,77 @@ func TestSessionPingAndHealth(t *testing.T) {
 }
 
 func TestPartialStartupAndStop(t *testing.T) {
-	live := newListener(t)
-	proxy := aggregate.Server{Lanes: []aggregate.Dial{aggregate.Direct}}
-	go proxy.ServeContext(t.Context(), live)
-	closed := newListener(t)
-	p := Profile{Mode: "local", Port: freePort(t), Endpoints: []string{closed.Addr().String(), live.Addr().String()}, AutoPing: true}
-	closed.Close()
+	f := newSSHLaneServer(t)
+	f.reject.Store(1) // The first session fails; the next configured session takes over.
+	p := f.profile(t, 2)
 	r := run(t, p)
 	st := r.Stats()
-	if st.Online != 1 || st.Reconnecting != 1 || !st.Running || st.Lanes[0].State != "reconnecting" || !st.AutoPing {
+	if st.Online != 1 || st.Reconnecting != 1 || st.Standby != 0 || !st.Running {
 		t.Fatalf("partial startup: %+v", st)
+	}
+	// The failed session retries after its short backoff and rejoins the pool.
+	deadline := time.Now().Add(3 * time.Second)
+	for r.Stats().Online < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st := r.Stats(); st.Online != 2 || st.Reconnecting != 0 {
+		t.Fatalf("failed session did not recover: %+v", st)
 	}
 	r.Close()
 	if st := r.Stats(); st.Running || st.Online != 0 || st.Reconnecting != 0 || r.Ping(0) == nil {
 		t.Fatalf("disconnect during backoff: %+v", st)
 	}
-	p.Endpoints = make([]string, 32)
-	for i := range p.Endpoints {
-		p.Endpoints[i] = live.Addr().String()
+}
+
+// Startup connects the first session and returns without waiting for every
+// configured session to finish its handshake.
+func TestStartIsFastWithManySessions(t *testing.T) {
+	f := newSSHLaneServer(t)
+	p := f.profile(t, 8)
+	start := time.Now()
+	r := run(t, p)
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("startup waited for every session: %v", elapsed)
 	}
-	full := run(t, p)
-	until := time.Now().Add(3 * time.Second)
-	for full.Stats().Online != 32 && time.Now().Before(until) {
-		time.Sleep(5 * time.Millisecond)
+	if st := r.Stats(); st.Online != 1 || st.Standby != 7 {
+		t.Fatalf("expected one online and seven standby sessions: %+v", st)
 	}
-	if st := full.Stats(); st.Online != 32 {
-		t.Fatalf("32 sessions: %+v", st)
+}
+
+// Width follows traffic: one session carries the first stream, and standby
+// sessions join as parallel streams arrive, up to the configured count.
+func TestWidthFollowsTraffic(t *testing.T) {
+	f := newSSHLaneServer(t)
+	p := f.profile(t, 4)
+	r := run(t, p)
+	var conns []net.Conn
+	defer func() {
+		for _, c := range conns {
+			c.Close()
+		}
+	}()
+	open := func() {
+		c := dial(t, p.Port, "example.invalid:443")
+		conns = append(conns, c)
+		c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		var id [1]byte
+		if _, err := io.ReadFull(c, id[:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open() // Carries the first stream on the first session.
+	for want := 2; want <= 3; want++ {
+		open()
+		deadline := time.Now().Add(3 * time.Second)
+		for r.Stats().Online < want && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if r.Stats().Online < want {
+			t.Fatalf("online sessions did not grow to %d: %+v", want, r.Stats())
+		}
+	}
+	if st := r.Stats(); st.Online != 3 || st.Standby != 1 {
+		t.Fatalf("width after three streams: %+v", st)
 	}
 }
 
@@ -198,30 +323,22 @@ func TestProfileFirstHop(t *testing.T) {
 	}
 }
 
-// A slow handshake must not hide a peer that has already recovered on retry.
+// A slow handshake must not delay a healthy sibling, and a failed session
+// recovers in the background without disturbing the one that replaced it.
 func TestRecoveryDuringStartup(t *testing.T) {
-	slow := newListener(t)
-	retry := newListener(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	// The first request gets an invalid SOCKS greeting; later requests work.
-	go func() {
-		c, err := retry.Accept()
-		if err != nil {
-			return
-		}
-		c.Close()
-		proxy := aggregate.Server{Lanes: []aggregate.Dial{aggregate.Direct}}
-		proxy.ServeContext(ctx, retry)
-	}()
-	p := Profile{Mode: "local", Port: freePort(t), Endpoints: []string{slow.Addr().String(), retry.Addr().String()}}
+	f := newSSHLaneServer(t)
+	f.reject.Store(1)
+	p := f.profile(t, 2)
 	start := time.Now()
-	r, err := Start(ctx, p)
-	if err != nil {
-		t.Fatal(err)
+	r := run(t, p)
+	if st := r.Stats(); st.Online != 1 || st.Lanes[1].State != "online" || time.Since(start) > 1500*time.Millisecond {
+		t.Fatalf("expected fast failover to the second session: %+v after %v", st, time.Since(start))
 	}
-	defer r.Close()
-	if st := r.Stats(); st.Online != 1 || st.Lanes[1].State != "online" || time.Since(start) < time.Second {
-		t.Fatalf("expected backoff, recovery and a pending sibling: %+v", st)
+	deadline := time.Now().Add(3 * time.Second)
+	for r.Stats().Online < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st := r.Stats(); st.Online != 2 || st.Lanes[0].State != "online" {
+		t.Fatalf("expected the first session to recover: %+v", st)
 	}
 }

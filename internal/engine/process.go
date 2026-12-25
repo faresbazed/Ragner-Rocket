@@ -118,7 +118,7 @@ func (r *laneRun) launch(ctx context.Context, name string, build buildCommand, i
 	exited := make(chan struct{})
 	r.wg.Add(1)
 	go func() { defer r.wg.Done(); cmd.Wait(); close(exited) }()
-	ticker := time.NewTicker(75 * time.Millisecond)
+	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {

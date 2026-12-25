@@ -5,14 +5,89 @@ const android = window.RocketAndroid;
 const token = android || location.hash.slice(1);
 history.replaceState(null, '', location.pathname);
 const form = $('setup');
-const transports = {
-  xray: { xray: 'Direct', 'slowdns-xray': 'SlowDNS + Xray', 'slipstream-xray': 'Slipstream + Xray' },
-  ssh: { ssh: 'Direct', tls: 'SSL / TLS', ws: 'WebSocket', slowdns: 'SlowDNS', 'slipstream-ssh': 'Slipstream + SSH' },
-  local: { slipstream: 'Slipstream', local: 'Local endpoints' },
+
+const DEFAULT_SESSIONS = 8;
+
+const TYPES = {
+  vless: { label: 'VLESS', family: 'xray', sub: 'Xray · UUID' },
+  vmess: { label: 'VMess', family: 'xray', sub: 'Xray · UUID' },
+  trojan: { label: 'Trojan', family: 'xray', sub: 'Xray · password' },
+  shadowsocks: { label: 'Shadowsocks', family: 'xray', sub: 'Xray · method and password' },
+  socks: { label: 'SOCKS5', family: 'xray', sub: 'Xray · SOCKS5 exit' },
+  http: { label: 'HTTP', family: 'xray', sub: 'Xray · HTTP exit' },
+  ssh: { label: 'SSH', family: 'ssh', sub: 'SSH, TLS, WebSocket, SlowDNS or Slipstream' },
+  slipstream: { label: 'Slipstream', family: 'slipstream', sub: 'SOCKS5 exit over a DNS tunnel' },
 };
-const protocolNames = { xray: 'Xray', ssh: 'SSH', local: 'SOCKS5' };
-const names = Object.assign({}, ...Object.values(transports));
-const remembered = { xray: 'xray', ssh: 'ssh', local: 'slipstream' };
+const TYPE_ORDER = ['vless', 'vmess', 'trojan', 'shadowsocks', 'socks', 'http', 'ssh', 'slipstream'];
+
+// The transport picker matches the nine names and subtitles users know from
+// other clients; aliases are translated to Xray's own network names.
+const TRANSPORTS = [
+  { value: 'none', label: 'none', sub: 'TCP' },
+  { value: 'http', label: 'http', sub: 'HTTP Transport' },
+  { value: 'h2', label: 'h2', sub: 'HTTP2 Transport' },
+  { value: 'websocket', label: 'websocket', sub: 'Websocket Transport' },
+  { value: 'mkcp', label: 'mkcp', sub: 'KCP/mKCP Transport' },
+  { value: 'grpc', label: 'grpc', sub: 'GRPC Transport' },
+  { value: 'quic', label: 'quic', sub: 'QUIC Transport' },
+  { value: 'httpupgrade', label: 'httpupgrade', sub: 'HTTP Upgrade Transport' },
+  { value: 'xhttp', label: 'xhttp', sub: 'XHTTP Transport' },
+];
+const SSH_TRANSPORTS = [
+  { value: 'direct', label: 'direct', sub: 'Direct SSH' },
+  { value: 'tls', label: 'tls', sub: 'SSL / TLS' },
+  { value: 'websocket', label: 'websocket', sub: 'WebSocket' },
+  { value: 'slowdns', label: 'slowdns', sub: 'SlowDNS + SSH' },
+  { value: 'slipstream', label: 'slipstream', sub: 'Slipstream + SSH' },
+];
+const SSH_TLS = [
+  { value: 'auto', label: 'Auto', sub: 'TLS for SSL/TLS and WebSocket, off for Direct' },
+  { value: 'on', label: 'On', sub: 'Always wrap the SSH stream in TLS' },
+  { value: 'off', label: 'Off', sub: 'Never wrap the SSH stream in TLS' },
+];
+const UNDERLAYS = [
+  { value: 'direct', label: 'Direct', sub: 'Xray connects straight to the server' },
+  { value: 'slowdns', label: 'SlowDNS', sub: 'Xray inside a DNSTT tunnel' },
+  { value: 'slipstream', label: 'Slipstream', sub: 'Xray inside a Slipstream DNS tunnel' },
+];
+const UDP_OPTIONS = [
+  { value: 'on', label: 'On', sub: 'Carry UDP when the protocol supports it' },
+  { value: 'off', label: 'Off', sub: 'TCP only' },
+];
+const FRAGMENT_OPTIONS = [
+  { value: 'off', label: 'Off' },
+  { value: 'tlshello', label: 'On · tlshello', sub: 'Split the TLS handshake into pieces' },
+];
+const XHTTP_MODES = ['auto', 'packet-up', 'stream-up', 'stream-one'].map((v) => ({
+  value: v,
+  label: v,
+  sub: v === 'auto' ? 'Choose per request' : v === 'packet-up' ? 'One upload request per packet' : v === 'stream-up' ? 'One upload stream' : 'One request for both directions',
+}));
+const HEADER_TYPES = ['none', 'srtp', 'utp', 'wechat-video', 'dtls', 'wireguard'].map((v) => ({ value: v, label: v }));
+
+const PROFILE_KEYS = [
+  'name', 'mode', 'port', 'sessions', 'autoPing', 'link', 'ns', 'pubkey', 'resolver', 'cert', 'host',
+  'sshPort', 'username', 'password', 'privateKey', 'keyPassphrase', 'tls', 'fingerprint', 'sni', 'payload',
+  'proxy', 'proto', 'serverHost', 'serverPort', 'uuid', 'method', 'encryption', 'network', 'path',
+  'hostHeader', 'authority', 'security', 'alpn', 'fp', 'flow', 'serviceName', 'xhttpMode', 'multi',
+  'headerType', 'seed', 'extra', 'vmessSecurity', 'pbk', 'sid', 'spx', 'verifyName', 'mux', 'allowInsecure',
+  'tfo', 'udpRelay', 'ech', 'http2', 'fragment', 'earlyData',
+];
+
+const protocolLabels = {
+  vless: 'VLESS', vmess: 'VMess', trojan: 'Trojan', ss: 'Shadowsocks', shadowsocks: 'Shadowsocks',
+  socks: 'SOCKS5', http: 'HTTP', anytls: 'AnyTLS',
+};
+const networkLabels = {
+  tcp: 'TCP', ws: 'WebSocket', grpc: 'gRPC', xhttp: 'XHTTP', splithttp: 'XHTTP', httpupgrade: 'HTTPUpgrade',
+  kcp: 'mKCP', h2: 'H2', quic: 'QUIC', http: 'HTTP',
+};
+const modeNames = {
+  xray: 'Xray · Direct', 'slowdns-xray': 'SlowDNS · Xray', 'slipstream-xray': 'Slipstream · Xray',
+  ssh: 'SSH · Direct', tls: 'SSH · SSL / TLS', ws: 'SSH · WebSocket', slowdns: 'SSH · SlowDNS',
+  'slipstream-ssh': 'SSH · Slipstream', slipstream: 'Slipstream',
+};
+
 let state = 'loading',
   info = {},
   saved = [],
@@ -23,7 +98,26 @@ let state = 'loading',
   busy = false,
   generation = 0,
   timer,
-  noticeTimer;
+  noticeTimer,
+  editorOpen = false,
+  settingAuto = false,
+  exportData = null;
+
+function blankDraft() {
+  return {
+    type: 'vless',
+    transport: 'websocket',
+    tls: 'none',
+    underlay: 'direct',
+    udpRelay: 'on',
+    fragment: 'off',
+    xhttpMode: 'auto',
+    headerType: 'none',
+    sshTransport: 'direct',
+    sshTls: 'auto',
+  };
+}
+let draft = blankDraft();
 
 function icon(name) {
   const ns = 'http://www.w3.org/2000/svg';
@@ -43,9 +137,10 @@ function notice(text, success = false) {
   $('notice').classList.toggle('success', success);
   $('notice').firstElementChild.replaceWith(icon(success ? 'circle-check' : 'circle-alert'));
   $('notice').hidden = !text;
-  if (success) noticeTimer = setTimeout(() => ($('notice').hidden = true), 3000);
+  if (success) noticeTimer = setTimeout(() => ($('notice').hidden = true), 3500);
 }
 $('dismiss').onclick = () => notice('');
+
 async function api(op, data = {}, signal) {
   if (android) {
     const reply = JSON.parse(android.call(op, JSON.stringify(data)));
@@ -64,9 +159,545 @@ async function api(op, data = {}, signal) {
   if (!res.ok) throw Error(reply.error || 'The request could not be completed.');
   return reply;
 }
+
+async function copyText(text, message) {
+  if (android) await api('copy', { text });
+  else await navigator.clipboard.writeText(text);
+  if (message) notice(message, true);
+}
+
+// ---------------------------------------------------------------- pickers
+
+function openPicker(title, options, current, onPick) {
+  $('pickerTitle').textContent = title;
+  const list = $('pickerList');
+  list.textContent = '';
+  for (const option of options) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'pickerRow';
+    const text = document.createElement('span');
+    text.className = 'pickerText';
+    const name = document.createElement('strong');
+    name.textContent = option.label;
+    text.append(name);
+    if (option.sub) {
+      const sub = document.createElement('small');
+      sub.textContent = option.sub;
+      text.append(sub);
+    }
+    row.append(text);
+    if (option.value === current) {
+      const check = icon('check');
+      check.classList.add('pickerCheck');
+      row.append(check);
+    }
+    row.onclick = () => {
+      $('picker').close();
+      onPick(option.value);
+    };
+    list.append(row);
+  }
+  $('picker').showModal();
+}
+$('pickerClose').onclick = () => $('picker').close();
+
+// ---------------------------------------------------------- profile <-> form
+
+function emptyProfile() {
+  const p = {};
+  for (const key of PROFILE_KEYS) p[key] = '';
+  Object.assign(p, {
+    name: '', mode: 'xray', port: 0, sessions: DEFAULT_SESSIONS, autoPing: false,
+    sshPort: 22, serverPort: 0, mux: true, udpRelay: 'on', fragment: 'off', tfo: false,
+    multi: false, allowInsecure: false, http2: false, earlyData: 0,
+  });
+  return p;
+}
+
+function transportLabel(value) {
+  return (TRANSPORTS.find((t) => t.value === value) || { label: value }).label;
+}
+function sshTransportLabel(value) {
+  const t = SSH_TRANSPORTS.find((x) => x.value === value);
+  return t ? (t.value === 'websocket' ? 'WebSocket' : t.label) : value;
+}
+function transportFromNetwork(network, headerType) {
+  const n = String(network || 'tcp').toLowerCase();
+  const h = String(headerType || '').toLowerCase();
+  if (n === 'tcp' || n === 'raw' || n === '') return h === 'http' ? 'http' : 'none';
+  if (n === 'ws' || n === 'websocket') return 'websocket';
+  if (n === 'kcp' || n === 'mkcp') return 'mkcp';
+  if (n === 'xhttp' || n === 'splithttp') return 'xhttp';
+  if (n === 'grpc' || n === 'httpupgrade' || n === 'h2' || n === 'quic') return n;
+  return n;
+}
+function transportToProfile() {
+  switch (draft.transport) {
+    case 'none': return { network: 'tcp', headerType: '' };
+    case 'http': return { network: 'tcp', headerType: 'http' };
+    case 'websocket': return { network: 'ws', headerType: '' };
+    case 'mkcp': return { network: 'kcp', headerType: draft.headerType === 'none' ? '' : draft.headerType };
+    case 'grpc': return { network: 'grpc', headerType: '' };
+    case 'httpupgrade': return { network: 'httpupgrade', headerType: '' };
+    case 'xhttp': return { network: 'xhttp', headerType: '' };
+    case 'h2': return { network: 'h2', headerType: '' };
+    case 'quic': return { network: 'quic', headerType: '' };
+    default: return { network: 'tcp', headerType: '' };
+  }
+}
+
+function profileMode() {
+  const family = TYPES[draft.type].family;
+  if (family === 'xray') {
+    if (draft.underlay === 'slowdns') return 'slowdns-xray';
+    if (draft.underlay === 'slipstream') return 'slipstream-xray';
+    return 'xray';
+  }
+  if (family === 'ssh') {
+    return { direct: 'ssh', tls: 'tls', websocket: 'ws', slowdns: 'slowdns', slipstream: 'slipstream-ssh' }[draft.sshTransport] || 'ssh';
+  }
+  return 'slipstream';
+}
+
+function setValue(id, value) {
+  const el = $(id);
+  if (!el) return;
+  if (el.type === 'checkbox') el.checked = !!value;
+  else el.value = value === undefined || value === null ? '' : value;
+}
+
+function fillInputs(p) {
+  for (const key of PROFILE_KEYS) {
+    const el = $(key);
+    if (!el || el.type === 'file' || el.type === 'range' || key === 'mode' || key === 'name') continue;
+    if (el.type === 'checkbox') el.checked = !!p[key];
+    else if (p[key] !== undefined && p[key] !== null) el.value = p[key];
+  }
+  $('name').value = p.name || '';
+  if (p.sni !== undefined) $('sniSsh').value = p.sni || '';
+}
+
+function resetEditor() {
+  form.reset();
+  draft = blankDraft();
+  for (const key of PROFILE_KEYS) {
+    const el = $(key);
+    if (!el || key === 'mux' || key === 'autoPing') continue;
+    if (el.type === 'checkbox') el.checked = false;
+    else if (el.id !== 'name') el.value = '';
+  }
+  $('mux').checked = true;
+  $('autoPing').checked = false;
+  $('sshPort').value = '22';
+  $('sessions').value = DEFAULT_SESSIONS;
+  $('path').value = '';
+  document.querySelectorAll('[data-reveal]').forEach((button) => reveal(button, false));
+}
+
+function draftFromProfile(p, isFull) {
+  draft = blankDraft();
+  if (isFull) {
+    if (p.mode === 'slipstream') draft.type = 'slipstream';
+    else if (['ssh', 'tls', 'ws', 'slowdns', 'slipstream-ssh'].includes(p.mode)) draft.type = 'ssh';
+    else draft.type = TYPES[p.proto] ? p.proto : 'vless';
+    if (p.mode === 'slowdns-xray') draft.underlay = 'slowdns';
+    else if (p.mode === 'slipstream-xray') draft.underlay = 'slipstream';
+    if (TYPES[draft.type].family === 'xray') {
+      draft.transport = transportFromNetwork(p.network, p.headerType);
+      draft.tls = ['none', 'tls', 'reality'].includes(String(p.security).toLowerCase()) ? String(p.security).toLowerCase() : 'none';
+      draft.udpRelay = p.udpRelay === 'off' ? 'off' : 'on';
+      draft.fragment = p.fragment === 'tlshello' ? 'tlshello' : 'off';
+      draft.xhttpMode = p.xhttpMode || 'auto';
+      draft.headerType = p.headerType || 'none';
+      if (p.headerType === 'none') draft.headerType = 'none';
+    } else if (TYPES[draft.type].family === 'ssh') {
+      draft.sshTransport = { ssh: 'direct', tls: 'tls', ws: 'websocket', slowdns: 'slowdns', 'slipstream-ssh': 'slipstream' }[p.mode] || 'direct';
+      draft.sshTls = ['auto', 'on', 'off'].includes(p.tls) ? p.tls : 'auto';
+    }
+  } else {
+    // fields read from a share link or an Xray JSON configuration
+    draft.type = TYPES[p.proto] ? p.proto : 'vless';
+    draft.transport = transportFromNetwork(p.network, p.headerType);
+    draft.tls = ['none', 'tls', 'reality'].includes(String(p.security).toLowerCase()) ? String(p.security).toLowerCase() : 'none';
+    draft.xhttpMode = p.xhttpMode || 'auto';
+    draft.headerType = p.headerType || 'none';
+    draft.udpRelay = 'on';
+    draft.fragment = p.fragment === 'tlshello' ? 'tlshello' : 'off';
+  }
+}
+
+function renderSummary() {
+  const family = TYPES[draft.type].family;
+  $('typeValue').textContent = TYPES[draft.type].label;
+  $('xrayMain').hidden = family !== 'xray';
+  $('sshMain').hidden = family !== 'ssh';
+  $('slipMain').hidden = family !== 'slipstream';
+  $('transportValue').textContent = transportLabel(draft.transport);
+  $('transportValueSsh').textContent = sshTransportLabel(draft.sshTransport);
+  $('tlsValue').textContent = draft.tls === 'none' ? 'Off' : draft.tls === 'reality' ? 'Reality' : 'On';
+  $('udpValue').textContent = draft.udpRelay === 'off' ? 'Off' : 'On';
+  $('trNameValue').textContent = transportLabel(draft.transport);
+  $('underlayValue').textContent = (UNDERLAYS.find((u) => u.value === draft.underlay) || { label: 'Direct' }).label;
+  $('sshTrValue').textContent = sshTransportLabel(draft.sshTransport);
+  $('sshTlsValue').textContent = draft.sshTls[0].toUpperCase() + draft.sshTls.slice(1);
+  $('trXhttpModeValue').textContent = draft.xhttpMode || 'auto';
+  $('trHeaderTypeValue').textContent = draft.headerType || 'none';
+  $('fragmentValue').textContent = draft.fragment === 'tlshello' ? 'On' : 'Off';
+  $('tlsOn').checked = draft.tls !== 'none';
+  $('realityOn').checked = draft.tls === 'reality';
+  $('tlsFields').hidden = draft.tls === 'none';
+  $('realityRow').hidden = draft.tls === 'none';
+
+  // Protocol-specific main fields.
+  const proto = draft.type;
+  $('methodRow').hidden = proto !== 'shadowsocks';
+  $('vmessSecurityRow').hidden = proto !== 'vmess';
+  $('encryptionRow').hidden = proto !== 'vless';
+  $('flowRow').hidden = proto !== 'vless';
+  $('credLabel').textContent = proto === 'vless' || proto === 'vmess' ? 'UUID' : proto === 'trojan' || proto === 'shadowsocks' ? 'Password' : 'User:Password';
+  $('uuid').placeholder = proto === 'vless' || proto === 'vmess' ? 'UUID' : proto === 'socks' || proto === 'http' ? 'Optional · user:password' : 'Password';
+
+  // SSH local fields: SlowDNS supplies the SSH destination from the server.
+  const slow = family === 'ssh' && draft.sshTransport === 'slowdns';
+  $('sshHostRow').hidden = slow;
+  $('sshPortRow').hidden = slow;
+
+  // Transport page.
+  $('xrayTransport').hidden = family !== 'xray';
+  $('sshTransport').hidden = family !== 'ssh';
+  $('underlayGroup').hidden = family !== 'xray';
+  const t = draft.transport;
+  const hasHost = ['websocket', 'http', 'httpupgrade', 'xhttp'].includes(t);
+  $('trHostRow').hidden = family !== 'xray' || !hasHost;
+  $('trPathRow').hidden = family !== 'xray' || !hasHost;
+  $('trServiceRow').hidden = family !== 'xray' || t !== 'grpc';
+  $('trMultiRow').hidden = family !== 'xray' || t !== 'grpc';
+  $('trXhttpModeRow').hidden = family !== 'xray' || t !== 'xhttp';
+  $('trAuthorityRow').hidden = family !== 'xray' || !['grpc', 'xhttp'].includes(t);
+  $('trHeaderTypeRow').hidden = family !== 'xray' || t !== 'mkcp';
+  $('trSeedRow').hidden = family !== 'xray' || t !== 'mkcp';
+  $('trEarlyRow').hidden = family !== 'xray' || t !== 'websocket';
+  $('trExtraRow').hidden = family !== 'xray' || t !== 'xhttp';
+  $('sshTlsRow').hidden = family !== 'ssh' || !['direct', 'tls', 'websocket'].includes(draft.sshTransport);
+
+  // DNS tunnel fields.
+  const dnsOn =
+    (family === 'xray' && draft.underlay !== 'direct') ||
+    (family === 'ssh' && ['slowdns', 'slipstream'].includes(draft.sshTransport)) ||
+    family === 'slipstream';
+  const slowdns = family === 'xray' ? draft.underlay === 'slowdns' : family === 'ssh' ? draft.sshTransport === 'slowdns' : false;
+  const slipstream = family === 'xray' ? draft.underlay === 'slipstream' : family === 'ssh' ? draft.sshTransport === 'slipstream' : family === 'slipstream';
+  $('dnsGroup').hidden = !dnsOn;
+  $('keyRow').hidden = !slowdns;
+  $('certRow').hidden = !slipstream;
+  $('resolverHint').textContent = slowdns
+    ? 'Separate resolvers with commas to rotate them across sessions. SlowDNS also accepts HTTPS resolver URLs.'
+    : 'Separate resolvers with commas to rotate them across sessions.';
+  updateHints();
+}
+
+function updateHints() {
+  const family = TYPES[draft.type].family;
+  let udp = false;
+  let message = '';
+  if (family === 'xray') {
+    const proto = draft.type;
+    const underlayOff = draft.underlay !== 'direct';
+    const nativeUDP = ['vless', 'vmess', 'trojan'].includes(proto);
+    const datagram = ['shadowsocks', 'socks'].includes(proto);
+    const proxy = $('proxy').value.trim();
+    const plugin = /(^|\n)\s*plugin=/i.test($('extra').value);
+    udp = draft.udpRelay !== 'off' && !underlayOff && (nativeUDP || datagram && !proxy && !plugin);
+    message = udp
+      ? 'TCP + UDP · Calls and QUIC require a UDP-capable server exit.'
+      : draft.udpRelay === 'off'
+        ? 'TCP only · UDP relay is turned off.'
+        : underlayOff
+          ? 'TCP only · DNS tunnel underlays cannot carry UDP calls or QUIC.'
+          : proto === 'http'
+            ? 'TCP only · HTTP exits cannot carry UDP.'
+            : 'TCP only · This configuration cannot carry UDP calls or QUIC.';
+  } else {
+    message = 'TCP only · SSH and DNS tunnels cannot carry UDP calls or QUIC.';
+  }
+  const hint = $('udpHint');
+  if (hint.textContent !== message) hint.textContent = message;
+  hint.classList.toggle('limited', !udp);
+  updateRouteText();
+}
+
+function updateRouteText() {
+  if (state === 'online' || state === 'starting' || state === 'stopping') return;
+  if (!editorOpen) {
+    $('route').textContent = 'No configuration';
+    return;
+  }
+  const family = TYPES[draft.type].family;
+  if (family === 'xray') {
+    const under = draft.underlay === 'slowdns' ? 'SlowDNS · ' : draft.underlay === 'slipstream' ? 'Slipstream · ' : '';
+    $('route').textContent = `${under}${TYPES[draft.type].label} · ${transportLabel(draft.transport)}`;
+  } else if (family === 'ssh') {
+    $('route').textContent = `SSH · ${sshTransportLabel(draft.sshTransport)}`;
+  } else {
+    $('route').textContent = 'Slipstream';
+  }
+}
+
+function showScreen(name) {
+  const screens = { main: 'screenMain', transport: 'screenTransport', tls: 'screenTLS' };
+  for (const [key, id] of Object.entries(screens)) $(id).hidden = key !== name;
+}
+
+function refreshLayout() {
+  const online = state === 'online';
+  const busyState = state === 'starting' || state === 'stopping';
+  $('empty').hidden = editorOpen || online || busyState;
+  $('setup').hidden = !editorOpen && !online && !busyState;
+  $('editorScreens').hidden = online || busyState;
+  $('sessionStatus').hidden = !online && !busyState;
+  $('onlineControls').hidden = !online;
+  $('lanes').hidden = !online;
+  $('save').disabled = !(state === 'idle' && editorOpen);
+  $('options').disabled = state !== 'idle';
+  $('profiles').disabled = state !== 'idle' && state !== 'loading' ? true : false;
+  $('power').disabled = busy || state === 'stopping' || (state === 'idle' && !editorOpen) || (!['idle', 'online', 'starting'].includes(state) && state !== 'loading');
+  if (state === 'idle') $('power').disabled = busy || !editorOpen;
+}
+
+function renderRecent() {
+  const list = $('recentList');
+  list.textContent = '';
+  $('recentWrap').hidden = !saved.length;
+  for (const p of saved) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'pickerRow';
+    const text = document.createElement('span');
+    text.className = 'pickerText';
+    const name = document.createElement('strong');
+    name.textContent = p.name;
+    const sub = document.createElement('small');
+    sub.textContent = describe(p).text;
+    text.append(name, sub);
+    row.append(text);
+    if (p.id && p.id === selectedID) row.append(icon('check'));
+    row.onclick = () => openProfileObject(p);
+    list.append(row);
+  }
+}
+
+function showEmpty() {
+  editorOpen = false;
+  selected = '';
+  selectedID = '';
+  renderRecent();
+  refreshLayout();
+  updateRouteText();
+}
+
+function startManual() {
+  resetEditor();
+  draft = blankDraft();
+  selected = '';
+  selectedID = '';
+  editorOpen = true;
+  $('editorTitle').textContent = 'New configuration';
+  $('addChoice').hidden = true;
+  showScreen('main');
+  renderSummary();
+  refreshLayout();
+  updateRouteText();
+  $('serverHost').focus();
+}
+
+// Build the profile object the backend receives from the current editor.
+function buildProfile() {
+  const p = emptyProfile();
+  const family = TYPES[draft.type].family;
+  p.mode = profileMode();
+  p.name = $('name').value.trim();
+  p.sessions = Math.min(32, Math.max(1, Math.round(Number($('sessions').value)) || 1));
+  p.autoPing = $('autoPing').checked;
+  p.proxy = $('proxy').value.trim();
+  p.payload = $('payload').value.trim();
+  if (family === 'xray') {
+    p.proto = draft.type;
+    p.serverHost = $('serverHost').value.trim();
+    p.serverPort = Number($('serverPort').value) || 0;
+    p.uuid = $('uuid').value.trim();
+    p.method = $('method').value.trim();
+    p.vmessSecurity = $('vmessSecurity').value.trim();
+    p.encryption = $('encryption').value.trim();
+    p.flow = $('flow').value.trim();
+    const t = transportToProfile();
+    p.network = t.network;
+    p.headerType = t.headerType;
+    p.hostHeader = $('hostHeader').value.trim();
+    p.path = $('path').value.trim() || '/';
+    p.serviceName = $('serviceName').value.trim();
+    p.multi = $('multi').checked;
+    p.xhttpMode = draft.xhttpMode === 'auto' ? '' : draft.xhttpMode;
+    p.authority = $('authority').value.trim();
+    p.seed = $('seed').value.trim();
+    p.earlyData = Number($('earlyData').value) || 0;
+    p.extra = $('extra').value.trim();
+    p.security = draft.tls;
+    p.sni = $('sni').value.trim();
+    p.alpn = $('alpn').value.trim();
+    p.fp = $('fp').value.trim();
+    p.pbk = $('pbk').value.trim();
+    p.sid = $('sid').value.trim();
+    p.spx = $('spx').value.trim();
+    p.verifyName = $('verifyName').value.trim();
+    p.allowInsecure = $('allowInsecure').checked;
+    p.ech = $('ech').value.trim();
+    p.http2 = $('http2').checked;
+    p.fragment = draft.fragment;
+    p.tfo = $('tfo').checked;
+    p.mux = $('mux').checked;
+    p.udpRelay = draft.udpRelay;
+    if (draft.underlay !== 'direct') {
+      p.ns = $('ns').value.trim();
+      p.resolver = $('resolver').value.trim();
+      p.pubkey = $('pubkey').value.trim();
+      p.cert = $('cert').value.trim();
+    }
+  } else if (family === 'ssh') {
+    p.host = $('host').value.trim();
+    p.sshPort = Number($('sshPort').value) || 22;
+    p.username = $('username').value.trim();
+    p.password = $('password').value;
+    p.privateKey = $('privateKey').value;
+    p.keyPassphrase = $('keyPassphrase').value;
+    p.fingerprint = $('fingerprint').value.trim();
+    p.sni = $('sniSsh').value.trim();
+    p.tls = draft.sshTls;
+    if (['slowdns', 'slipstream'].includes(draft.sshTransport)) {
+      p.ns = $('ns').value.trim();
+      p.resolver = $('resolver').value.trim();
+      p.pubkey = $('pubkey').value.trim();
+      p.cert = $('cert').value.trim();
+    }
+    if (draft.sshTransport === 'slowdns') p.host = '';
+  } else {
+    p.ns = $('ns').value.trim();
+    p.resolver = $('resolver').value.trim();
+    p.cert = $('cert').value.trim();
+  }
+  return p;
+}
+
+function profileFromFields(fields) {
+  const p = emptyProfile();
+  const known = new Set(PROFILE_KEYS);
+  for (const [key, value] of Object.entries(fields)) {
+    if (known.has(key) && value !== undefined && value !== null) p[key] = value;
+  }
+  if (!p.mode) p.mode = 'xray';
+  if (!['xray', 'slowdns-xray', 'slipstream-xray'].includes(p.mode)) {
+    if (p.mode === 'ssh') p.sshPort = p.sshPort || 22;
+  }
+  if (!p.sessions || p.sessions < 1) p.sessions = DEFAULT_SESSIONS;
+  if (p.sessions > 32) p.sessions = 32;
+  if (['xray', 'slowdns-xray', 'slipstream-xray'].includes(p.mode)) {
+    if (!p.proto) p.proto = 'vless';
+    if (!p.security) p.security = 'none';
+    if (!p.network) p.network = 'tcp';
+  }
+  if (!p.udpRelay) p.udpRelay = 'on';
+  if (!p.fragment) p.fragment = 'off';
+  return p;
+}
+
+function suggestName(p) {
+  if (p.name && p.name.trim()) return p.name.trim();
+  if (p.serverHost) return `${p.serverHost}${p.serverPort ? ':' + p.serverPort : ''}`;
+  if (p.host) return `${p.host}${p.sshPort ? ':' + p.sshPort : ''}`;
+  if (p.ns) return p.ns;
+  return 'Configuration';
+}
+
+function sameSettings(a, b) {
+  const keys = PROFILE_KEYS.filter((k) => k !== 'name' && k !== 'id' && k !== 'autoPing');
+  for (const key of keys) {
+    const left = a[key] === undefined || a[key] === null ? '' : a[key];
+    const right = b[key] === undefined || b[key] === null ? '' : b[key];
+    if (String(left) !== String(right)) return false;
+  }
+  return true;
+}
+
+async function openFields(fields) {
+  if (fields && typeof fields.mode === 'string') {
+    return openProfileObject(fields);
+  }
+  resetEditor();
+  const p = profileFromFields(Object.assign({ mode: 'xray' }, fields));
+  draftFromProfile(p, false);
+  fillInputs(p);
+  $('sniSsh').value = p.sni || '';
+  $('path').value = p.path || '/';
+  selected = '';
+  selectedID = '';
+  editorOpen = true;
+  $('editorTitle').textContent = 'New configuration';
+  showScreen('main');
+  renderSummary();
+  refreshLayout();
+  updateRouteText();
+}
+
+async function openProfileObject(p) {
+  let profile = Object.assign({}, p);
+  if (!profile.mode || profile.mode === 'local') {
+    if (profile.mode === 'local') {
+      notice('This saved configuration used the removed local SOCKS proxy and cannot be opened.');
+      return;
+    }
+    profile.mode = 'xray';
+  }
+  if (profile.link && !profile.proto && !profile.serverHost && !profile.host) {
+    try {
+      const parsed = await api('parse', { link: profile.link });
+      const fields = parsed.profiles && parsed.profiles[0];
+      if (fields) {
+        const overrides = {};
+        for (const key of ['name', 'id', 'sessions', 'autoPing', 'sni', 'verifyName', 'allowInsecure', 'payload', 'proxy']) {
+          const v = profile[key];
+          if (v !== undefined && v !== '' && v !== false && v !== null) overrides[key] = v;
+        }
+        profile = Object.assign(profileFromFields(Object.assign({ mode: 'xray' }, fields)), overrides);
+        profile.id = p.id || '';
+      }
+    } catch (e) {
+      notice(e.message);
+      return;
+    }
+  }
+  resetEditor();
+  draftFromProfile(profile, true);
+  fillInputs(profile);
+  if (TYPES[draft.type].family === 'ssh') $('sniSsh').value = profile.sni || '';
+  if (!profile.path) $('path').value = '';
+  selected = profile.name || '';
+  selectedID = profile.id || '';
+  editorOpen = true;
+  $('editorTitle').textContent = selected || 'New configuration';
+  $('name').value = selected;
+  showScreen('main');
+  renderSummary();
+  refreshLayout();
+  updateRouteText();
+  $('modal').close();
+  notice('');
+}
+
+// ---------------------------------------------------------------- dialogs
+
 function showDialog(id, title) {
   cancelProfilePings();
-  for (const part of ['library', 'saveForm', 'guide', 'confirm']) $(part).hidden = part !== id;
+  for (const part of ['library', 'guide', 'confirm', 'exportBox']) $(part).hidden = part !== id;
   $('title').textContent = title;
   $('dialogError').hidden = true;
   $('modal').showModal();
@@ -86,7 +717,7 @@ $('modal').onclick = (e) => {
   )
     $('modal').close();
 };
-$('sessionHelp').onclick = $('help').onclick = () => showDialog('guide', 'Setup guide');
+$('help').onclick = () => showDialog('guide', 'Setup guide');
 function confirmAction(title, description, action, callback) {
   $('prompt').textContent = description;
   $('accept').textContent = action;
@@ -105,7 +736,7 @@ function confirmAction(title, description, action, callback) {
 $('quit').onclick = () =>
   confirmAction(
     'Quit Ragnar-Rocket?',
-    'This closes the local proxy and stops all sessions. Unsaved settings will be lost.',
+    'This stops the VPN and all sessions. Unsaved settings will be lost.',
     'Quit app',
     async () => {
       await api('quit');
@@ -123,8 +754,8 @@ $('quit').onclick = () =>
     },
   );
 
-// linkInfo reads the parts of a share link the list needs, so a profile saved
-// as a link describes itself too.
+// ---------------------------------------------------------------- describe
+
 function linkInfo(link) {
   const text = String(link || '').trim();
   if (!text) return null;
@@ -151,114 +782,9 @@ function linkInfo(link) {
     return null;
   }
 }
-const protocolLabels = {
-  vless: 'VLESS',
-  vmess: 'VMess',
-  trojan: 'Trojan',
-  ss: 'Shadowsocks',
-  shadowsocks: 'Shadowsocks',
-  socks: 'SOCKS5',
-  http: 'HTTP',
-  anytls: 'AnyTLS',
-};
-const networkLabels = {
-  ws: 'WebSocket',
-  tcp: 'TCP',
-  grpc: 'gRPC',
-  xhttp: 'XHTTP',
-  splithttp: 'XHTTP',
-  httpupgrade: 'HTTPUpgrade',
-  kcp: 'mKCP',
-};
-// importLink reads a share link into the editable fields. It runs on the page
-// rather than through the app so Windows and Android import identically.
-function importLink(text) {
-  const link = String(text || '').trim();
-  if (!link) throw Error('Copy a share link first, then press Fill from link.');
-  if (/^vmess:\/\//i.test(link)) {
-    let v;
-    try {
-      v = JSON.parse(atob(link.slice(8).split('#')[0].replace(/-/g, '+').replace(/_/g, '/')));
-    } catch {
-      throw Error('That VMess link is not readable.');
-    }
-    const network = (v.net || 'tcp').toLowerCase();
-    return {
-      proto: 'vmess',
-      serverHost: v.add || '',
-      serverPort: Number(v.port) || 443,
-      uuid: v.id || '',
-      network,
-      path: v.path || '/',
-      hostHeader: v.host || '',
-      sni: v.sni || '',
-      security: (v.tls || 'none').toLowerCase(),
-      alpn: v.alpn || '',
-      fp: v.fp || '',
-      flow: '',
-      encryption: '',
-      serviceName: network === 'grpc' ? v.path || '' : '',
-      pbk: '',
-      sid: '',
-      spx: '',
-      allowInsecure: false,
-    };
-  }
-  let url;
-  try {
-    url = new URL(link);
-  } catch {
-    throw Error('That does not look like a share link.');
-  }
-  const scheme = url.protocol.replace(':', '').toLowerCase();
-  if (!['vless', 'trojan', 'ss', 'socks', 'http'].includes(scheme)) {
-    throw Error('Use a vless, vmess, trojan, ss, socks or http link.');
-  }
-  const q = url.searchParams;
-  let path = q.get('path') || '/';
-  if (/^%2f/i.test(path)) {
-    try {
-      path = decodeURIComponent(path);
-    } catch {
-      path = '/';
-    }
-  }
-  const security = (q.get('security') || (scheme === 'trojan' ? 'tls' : 'none')).toLowerCase();
-  let uuid = url.username ? decodeURIComponent(url.username) : '';
-  if (scheme === 'ss') {
-    try {
-      uuid = atob(uuid.replace(/-/g, '+').replace(/_/g, '/'));
-    } catch {
-      uuid = url.username ? decodeURIComponent(url.username) : '';
-    }
-  }
-  const insecure = q.has('allowInsecure')
-    ? q.get('allowInsecure') === '' || /^(1|true|yes|on)$/i.test(q.get('allowInsecure'))
-    : q.has('insecure');
-  return {
-    proto: scheme,
-    serverHost: url.hostname,
-    serverPort: Number(url.port) || (security === 'tls' ? 443 : 80),
-    uuid,
-    network: (q.get('type') || 'tcp').toLowerCase(),
-    path,
-    hostHeader: q.get('host') || url.hostname,
-    sni: q.get('sni') || '',
-    security,
-    alpn: q.get('alpn') || '',
-    fp: q.get('fp') || '',
-    flow: q.get('flow') || '',
-    encryption: q.get('encryption') || '',
-    serviceName: q.get('serviceName') || '',
-    pbk: q.get('pbk') || '',
-    sid: q.get('sid') || '',
-    spx: q.get('spx') || '',
-    allowInsecure: insecure,
-  };
-}
 
-// describe says what a saved profile actually is, in the same shape on both
-// platforms: protocol, transport, security, and whether it can carry UDP.
+// describe says what a saved profile actually is: protocol, transport,
+// security, and whether it can carry UDP.
 function describe(p) {
   const mode = p.mode || '';
   const link = linkInfo(p.link);
@@ -278,15 +804,13 @@ function describe(p) {
     const nativeUDP = ['vless', 'vmess', 'trojan', 'anytls'].includes(protocol);
     const plugin = /[?&]plugin=/.test(p.link || '');
     const datagram = protocol === 'ss' || protocol === 'shadowsocks' || protocol === 'socks';
-    udp = nativeUDP || network === 'kcp' || (datagram && !p.proxy && !plugin);
+    udp = p.udpRelay !== 'off' && !(mode === 'slowdns-xray' || mode === 'slipstream-xray') && (nativeUDP || network === 'kcp' || (datagram && !p.proxy && !plugin));
     if (p.proxy && !nativeUDP) udp = false;
-    if (mode === 'slowdns-xray' || mode === 'slipstream-xray') udp = false;
-  } else if (mode === 'local') {
-    parts.push('SOCKS5 endpoints');
-    udp = true;
+  } else if (mode === 'slipstream') {
+    parts.push('Slipstream');
   } else {
     if (mode === 'slowdns') parts.push('SlowDNS');
-    if (mode === 'slipstream' || mode === 'slipstream-ssh') parts.push('Slipstream');
+    if (mode === 'slipstream-ssh') parts.push('Slipstream');
     parts.push('SSH');
     if (mode === 'tls') parts.push('TLS');
     if (mode === 'ws') parts.push('WebSocket');
@@ -294,269 +818,15 @@ function describe(p) {
   return { text: parts.filter(Boolean).join(' / '), udp };
 }
 
-function routeName(mode) {
-  if (mode.endsWith('-xray')) return names[mode];
-  const kind = Object.keys(transports).find((key) => Object.prototype.hasOwnProperty.call(transports[key], mode));
-  return `${protocolNames[kind]} · ${names[mode]}`;
-}
-const radio = (name) => form.elements.namedItem(name);
-function modes(mode) {
-  const kind = radio('protocol').value;
-  const options = Object.entries(transports[kind]).map(([id, label]) => new Option(label, id));
-  $('transport').options.length = 0;
-  for (const option of options) $('transport').add(option);
-  $('transport').value = mode || remembered[kind];
-  configure();
-}
-function display(id, visible) {
-  $(id).hidden = !visible;
-}
-function configure() {
-  const mode = $('transport').value;
-  const slow = mode.startsWith('slowdns'),
-    slip = mode.startsWith('slipstream');
-  const xr = mode.includes('xray'),
-    local = mode === 'local',
-    ssh = slow || mode === 'slipstream-ssh' || (!xr && !local && !slip);
-  remembered[radio('protocol').value] = mode;
-  display('linkRow', xr);
-  display('manualRow', xr);
-  display('dnsRows', slow || slip);
-  display('keyRow', slow);
-  display('certRow', slip);
-  display('sshRows', ssh);
-  display('tlsRow', ssh && !slow);
-  display('hostRow', !slow);
-  display('slowNote', slow);
-  display('sniRow', xr || (ssh && !slow));
-  display('endpointsRow', local);
-  display('sessionRow', !local);
-  display('muxRow', xr);
-  display('payloadRow', xr || (ssh && !slow));
-  display('proxyRow', !local);
-  $('domainLabel').textContent = slow ? 'SlowDNS domain' : 'Slipstream domain';
-  $('resolver').placeholder = slow ? 'IP:port or HTTPS URL' : 'Resolver IP:port';
-  $('payload').placeholder = xr
-    ? 'X-Header: value'
-    : `GET /ragnar-sshws${mode === 'ws' ? 'f' : ''} HTTP/1.1\nHost: [host]`;
-  $('payloadHint').textContent = xr
-    ? 'WebSocket or XHTTP links. Enter headers or one GET request for the configured host.'
-    : 'One HTTP Upgrade request or headers. Supports [host], [port] and [crlf]. Leave blank for the default handshake.';
-  if (local) radio('routing').value = 'proxy';
-  document.querySelector('input[value="vpn"]').disabled = local;
-  if (state === 'idle' || state === 'loading') $('route').textContent = routeName(mode);
-  updateRouting();
-}
-function updateRouting() {
-  const vpn = info.port ? info.vpn : radio('routing').value === 'vpn';
-  const mode = info.mode || $('transport').value;
-  const link = $('link').value.trim().toLowerCase();
-  const nativeUDP = /^(socks|ss):/.test(link);
-  const preview = mode === 'local' || (mode === 'xray' && !link.startsWith('http:') &&
-    !(nativeUDP && $('proxy').value.trim()) && !(/^ss:/.test(link) && /[?&]plugin=.+/.test(link)));
-  const udp = info.state === 'online' ? info.stats.udpEnabled : preview;
-  const hint = $('udpHint');
-  const message = udp
-    ? mode === 'local' ? 'TCP + UDP · The local SOCKS5 endpoint must support UDP ASSOCIATE.'
-      : 'TCP + UDP · Calls and QUIC require a UDP-capable Xray or SOCKS5 exit.'
-    : mode === 'xray' ? 'TCP only · This Xray link or upstream proxy cannot carry UDP.'
-      : 'TCP only · SSH and DNS tunnels cannot carry UDP calls or QUIC, even with Xray.';
-  if (hint.textContent !== message) hint.textContent = message;
-  hint.classList.toggle('limited', !udp);
-  $('routingHint').textContent = vpn
-    ? android || info.admin ? 'VPN intercepts DNS and blocks port 853.'
-      : 'Exit and run as administrator to route Windows traffic.'
-    : mode === 'local' ? 'External endpoints work in local proxy mode only.'
-      : 'Set apps to use the local SOCKS5 address.';
-  $('address').textContent = `127.0.0.1:${info.port || $('port').value || '—'}`;
-  $('listenerMode').textContent = (info.port ? info.vpn : vpn) ? 'VPN + SOCKS5' : 'SOCKS5';
-}
-radio('protocol').forEach(
-  (el) =>
-    (el.onchange = () => {
-      for (const id of ['sni', 'payload', 'proxy', 'privateKey', 'keyPassphrase']) $(id).value = '';
-      modes();
-    }),
-);
-radio('routing').forEach((el) => (el.onchange = updateRouting));
-$('transport').onchange = () => {
-  if (radio('protocol').value === 'ssh') {
-    $('sni').value = '';
-    $('payload').value = '';
-  }
-  configure();
-};
-for (const id of ['port', 'link', 'proxy']) $(id).oninput = updateRouting;
-function adjust(value, fromInput = false) {
-  const n = Math.min(32, Math.max(1, Math.round(Number(value)) || 1));
-  if (!fromInput) $('sessions').value = n;
-  $('slider').value = n;
-  $('slider').style.setProperty('--position', ((n - 1) * 100) / 31 + '%');
-  $('minus').disabled = n === 1;
-  $('plus').disabled = n === 32;
-}
-$('slider').oninput = () => adjust($('slider').value);
-$('sessions').oninput = () => adjust($('sessions').value, true);
-$('sessions').onchange = () => adjust($('sessions').value);
-$('minus').onclick = () => adjust(Number($('sessions').value) - 1);
-$('plus').onclick = () => adjust(Number($('sessions').value) + 1);
-function reveal(button, visible) {
-  const field = button.dataset.reveal;
-  $(field).type = visible ? 'text' : 'password';
-  button.setAttribute('aria-label', (visible ? 'Hide ' : 'Show ') + field);
-  button.textContent = '';
-  button.append(icon(visible ? 'eye-off' : 'eye'));
-}
-document.querySelectorAll('[data-reveal]').forEach((button) => {
-  button.onclick = () => reveal(button, $(button.dataset.reveal).type === 'password');
-});
-// Pinning writes the learned key into the saved profile straight away, since
-// the form is hidden while a connection is up.
-$('pinHostKey').onclick = async () => {
-  const key = $('pinHostKey').dataset.key;
-  if (!key) return;
-  $('fingerprint').value = key;
-  $('hostKeyNote').hidden = true;
-  const profile = saved.find((p) => p.id && p.id === selectedID);
-  if (!profile) return notice('Key filled in. Save the profile to keep it.', true);
-  try {
-    profiles(await api('save', { ...profile, fingerprint: key }));
-    notice('Key pinned to this profile.', true);
-  } catch (error) {
-    notice(error.message);
-  }
-};
-$('paste').onclick = async () => {
-  try {
-    const text = (android ? await api('paste') : await navigator.clipboard.readText()).trim();
-    if (!$('options').disabled && !$('linkRow').hidden) {
-      $('link').value = text;
-      updateRouting();
-      $('link').focus();
-    }
-  } catch {
-    $('link').focus();
-    notice(android ? 'Touch and hold the link field to paste.' : 'Press Ctrl+V in the share link field to paste.');
-  }
-};
-$('copy').onclick = async () => {
-  try {
-    if (android) await api('copy', { address: $('address').textContent });
-    else await navigator.clipboard.writeText($('address').textContent);
-    notice('Local address copied.', true);
-  } catch {
-    notice('Copy this SOCKS5 address: ' + $('address').textContent);
-  }
-};
-$('certFile').onchange = async () => {
-  const file = $('certFile').files[0];
-  $('certFile').value = '';
-  if (!file) return;
-  if (file.size > 32000) return notice('Select a certificate smaller than 32 KB.');
-  try {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    if ($('options').disabled || $('certRow').hidden) return;
-    $('cert').value =
-      bytes[0] === 48 ? btoa(String.fromCharCode(...bytes)) : new TextDecoder().decode(bytes).trim();
-  } catch {
-    notice('Could not open this certificate. Paste its contents instead.');
-  }
-};
+// ---------------------------------------------------------------- profiles
 
-function collect(check) {
-  const p = { mode: $('transport').value, vpn: radio('routing').value === 'vpn', name: selected };
-  for (const el of form.querySelectorAll('input[id], textarea, select[id]')) {
-    if (el.closest('[hidden]') || el.type === 'file' || el.type === 'range' || el.id === 'transport')
-      continue;
-    if (el.type === 'checkbox') {
-      p[el.id] = el.checked;
-      continue;
-    }
-    const raw = ['password', 'keyPassphrase'].includes(el.id) ? el.value : el.value.trim();
-    if ((check || el.type === 'number') && (!el.checkValidity() || (el.required && !raw))) {
-      if (el.closest('details')) $('advanced').open = true;
-      el.focus();
-      const label = form.querySelector(`label[for="${el.id}"]`).textContent.trim();
-      notice(`${label}: ${el.validationMessage || 'Please fill out this field.'}`);
-      return;
-    }
-    p[el.id] = el.type === 'number' ? Number(raw) : raw;
-  }
-  if (p.mode === 'local') {
-    p.endpoints = p.endpoints
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    p.sessions = p.endpoints.length;
-    if (check && (p.sessions < 1 || p.sessions > 32)) {
-      notice('Enter between 1 and 32 endpoints.');
-      return;
-    }
-  }
-  return p;
+function profiles(list) {
+  saved = list || [];
+  $('count').textContent = saved.length;
+  $('count').hidden = !saved.length;
+  renderRecent();
 }
-// fill writes a profile's fields into the form without touching the mode, so
-// an imported link lands in the same fields a manual entry would use.
-function fill(p) {
-  for (const [key, value] of Object.entries(p)) {
-    const el = $(key);
-    if (!el || el.type === 'file' || el.type === 'range') continue;
-    if (el.type === 'checkbox') {
-      el.checked = !!value;
-      continue;
-    }
-    el.value = Array.isArray(value) ? value.join('\n') : value;
-  }
-  updateRouting();
-}
-$('import').onclick = async () => {
-  let text = '';
-  try {
-    text = (android ? await api('paste') : await navigator.clipboard.readText()).trim();
-  } catch {
-    text = '';
-  }
-  if (!text) text = $('link').value.trim();
-  if (!text) {
-    $('link').focus();
-    return notice('Copy a share link first, then press Fill from link.');
-  }
-  try {
-    $('link').value = text;
-    fill(importLink(text));
-    $('manual').open = true;
-    notice('Details filled in. Check them, then Connect or Save profile.', true);
-  } catch (error) {
-    notice(error.message);
-  }
-};
-function load(p = {}) {
-  form.reset();
-  selected = p.name || '';
-  selectedID = p.id || '';
-  $('heading').textContent = selected || 'Connection setup';
-  document.querySelectorAll('[data-reveal]').forEach((button) => reveal(button, false));
-  if (p.mode) {
-    radio('protocol').value = Object.keys(transports).find((k) => Object.prototype.hasOwnProperty.call(transports[k], p.mode));
-    radio('routing').value = p.vpn ? 'vpn' : 'proxy';
-    for (const el of form.querySelectorAll('input[id], textarea, select[id]')) {
-      if (el.id === 'transport') continue;
-      if (el.type === 'checkbox') {
-        el.checked = !!p[el.id];
-        continue;
-      }
-      if (el.type === 'file' || !p[el.id]) continue;
-      el.value = el.id === 'endpoints' ? p.endpoints.join('\n') : p[el.id];
-    }
-  } else {
-    Object.assign(remembered, { xray: 'xray', ssh: 'ssh', local: 'slipstream' });
-  }
-  $('advanced').open = false;
-  modes(p.mode);
-  adjust(p.sessions || 1);
-  $('modal').close();
-  notice('');
-}
+
 // Every saved profile gets an identity on the page, so both platforms can mark
 // which one is in use and pin a learned key into it.
 function newProfileId() {
@@ -565,18 +835,11 @@ function newProfileId() {
   else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
-function profiles(list) {
-  saved = list || [];
-  $('count').textContent = saved.length;
-  $('count').hidden = !saved.length;
-}
 function latency(el, ms) {
   el.textContent = ms == null ? '—' : ms < 0 ? 'Timeout' : `${ms} ms`;
   el.dataset.tone = ms == null ? '' : ms < 0 || ms >= 400 ? 'red' : ms < 180 ? 'green' : 'amber';
 }
 
-// Android invokes the callback by numeric ID. Timed-out or cancelled jobs must
-// never update a new profile list, even after closing and immediately reopening it.
 let profileRequest = 0, profileBatch;
 const pendingPings = new Map();
 if (android) window.profilePingReply = (id, ms) => pendingPings.get(id)?.(ms);
@@ -646,7 +909,8 @@ function library() {
   list.textContent = '';
   if (!saved.length) {
     const empty = document.createElement('p');
-    empty.textContent = 'No saved profiles yet. Use Save profile to keep your settings on this device.';
+    empty.className = 'hint';
+    empty.textContent = 'No saved configurations yet. Add one manually or import from your clipboard or a backup file.';
     list.append(empty);
   }
   for (const p of saved) {
@@ -656,9 +920,9 @@ function library() {
     open.textContent = p.name;
     const details = document.createElement('small');
     const summary = describe(p);
-    details.textContent = `${summary.text} · ${p.vpn ? (android ? 'Android VPN' : 'Windows VPN') : 'Local proxy'}`;
+    details.textContent = `${summary.text} · ${android ? 'Android VPN' : 'Windows VPN'}`;
     open.append(details);
-    open.onclick = () => load(p);
+    open.onclick = () => openProfileObject(p);
     const del = document.createElement('button');
     del.className = 'icon';
     del.setAttribute('aria-label', 'Delete ' + p.name);
@@ -670,10 +934,9 @@ function library() {
         'Delete profile',
         async () => {
           profiles(await api('delete', { id: p.id, name: p.name }));
-          if (selected === p.name) {
+          if (selected === p.name || selectedID === p.id) {
             selected = '';
             selectedID = '';
-            $('heading').textContent = 'Connection setup';
           }
           library();
         },
@@ -695,43 +958,202 @@ function library() {
   showDialog('library', 'Profiles');
 }
 $('profiles').onclick = library;
-$('new').onclick = () => load();
-function saveLabel() {
-  $('saveButton').textContent = saved.some(
-    (p) => p.name.toLowerCase() === $('name').value.trim().toLowerCase(),
-  )
-    ? 'Update profile'
-    : 'Save profile';
-}
-$('save').onclick = () => {
-  if (!collect(false)) return;
-  $('name').value = selected;
-  saveLabel();
-  showDialog('saveForm', 'Save profile');
-  $('name').focus();
+$('new').onclick = () => {
+  $('modal').close();
+  startManual();
 };
-$('name').oninput = saveLabel;
-$('saveForm').onsubmit = async (e) => {
-  e.preventDefault();
-  const p = collect(false);
-  if (!p) return;
-  p.name = $('name').value.trim();
+
+// Saving from the editor uses the Remarks field as the profile name.
+$('save').onclick = async () => {
+  if (state !== 'idle' || !editorOpen) return;
+  const p = buildProfile();
+  if (!p.name) {
+    $('name').focus();
+    return notice('Enter a name in Remarks, then Save.');
+  }
   p.id = selectedID || newProfileId();
-  $('saveButton').disabled = true;
   try {
     const list = await api('save', p);
     profiles(list);
     selected = p.name;
-    selectedID = (list.find((q) => q.name === p.name) || {}).id || selectedID;
-    $('heading').textContent = selected;
-    $('modal').close();
-    notice('Profile saved.', true);
+    selectedID = (list.find((q) => q.id === p.id || q.name.toLowerCase() === p.name.toLowerCase()) || {}).id || p.id;
+    $('editorTitle').textContent = selected;
+    notice('Configuration saved.', true);
   } catch (error) {
-    dialogError(error);
-  } finally {
-    $('saveButton').disabled = false;
+    notice(error.message);
   }
 };
+
+// ---------------------------------------------------------------- import / export
+
+async function readClipboard() {
+  if (android) return String(await api('paste')).trim();
+  return (await navigator.clipboard.readText()).trim();
+}
+
+async function importFromClipboard() {
+  let text = '';
+  try {
+    text = await readClipboard();
+  } catch {
+    return notice(android ? 'Copy a share link or backup first.' : 'Allow clipboard access or copy a link first, then try again.');
+  }
+  if (!text) return notice('The clipboard is empty. Copy a share link or backup first.');
+  await importText(text, 'clipboard');
+}
+
+async function importText(text, source) {
+  let res;
+  try {
+    res = await api('parse', { link: text });
+  } catch (error) {
+    return notice(error.message);
+  }
+  const list = res.profiles || [];
+  const errors = res.errors || [];
+  if (!list.length) return notice(errors[0] || 'Nothing could be imported.');
+  if (list.length === 1) {
+    await openFields(list[0]);
+    notice(`Imported from ${source}. Review it, then Save.`, true);
+    return;
+  }
+  // Multiple entries: merge into saved profiles, skipping exact duplicates and
+  // giving a new name to a different server that already uses that name.
+  let added = 0, duplicates = 0;
+  let current = saved.slice();
+  const names = () => current.map((q) => (q.name || '').toLowerCase());
+  for (const fields of list) {
+    const p = profileFromFields(fields);
+    p.name = suggestName(p);
+    let base = p.name;
+    let existing = current.find((q) => (q.name || '').toLowerCase() === p.name.toLowerCase());
+    if (existing && sameSettings(existing, p)) {
+      duplicates++;
+      continue;
+    }
+    let n = 2;
+    while (names().includes(p.name.toLowerCase())) p.name = `${base} ${n++}`;
+    p.id = newProfileId();
+    try {
+      current = await api('save', p);
+      added++;
+    } catch (error) {
+      errors.push(error.message);
+    }
+  }
+  profiles(current);
+  $('modal').close();
+  showEmpty();
+  const skipped = errors.length ? ` · ${errors.length} skipped` : '';
+  notice(`Imported ${added} configuration${added === 1 ? '' : 's'}${duplicates ? ` · ${duplicates} duplicate${duplicates === 1 ? '' : 's'}` : ''}${skipped}.`, true);
+}
+
+function openExport(title, hint, data) {
+  exportData = data;
+  $('exportHint').textContent = hint;
+  $('exportCopyLink').hidden = !data.link;
+  $('exportText').value = data.link || data.json;
+  $('exportNote').textContent = data.link
+    ? 'Copy the share link, or copy/save the full JSON which keeps every option including ones a link cannot carry.'
+    : 'The backup is a JSON file with every saved configuration. Import it from clipboard or file to restore them.';
+  showDialog('exportBox', title);
+}
+$('exportCopyLink').onclick = async () => {
+  if (!exportData) return;
+  try {
+    await copyText(exportData.link, 'Share link copied.');
+  } catch (e) {
+    dialogError(e);
+  }
+};
+$('exportCopyJson').onclick = async () => {
+  if (!exportData) return;
+  try {
+    await copyText(exportData.json, 'JSON copied.');
+  } catch (e) {
+    dialogError(e);
+  }
+};
+$('exportSave').onclick = () => {
+  if (!exportData) return;
+  try {
+    const blob = new Blob([exportData.json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = exportData.filename;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  } catch (e) {
+    dialogError(e);
+  }
+};
+
+async function exportProfile() {
+  if (!editorOpen) return;
+  const p = buildProfile();
+  p.name = p.name || suggestName(p);
+  let link = '';
+  try {
+    const reply = await api('export', p);
+    link = typeof reply === 'string' ? reply : (reply && reply.link) || '';
+  } catch (e) {
+    notice(e.message);
+    return;
+  }
+  openExport('Export configuration', `Share or back up “${p.name}”.`, {
+    link,
+    json: JSON.stringify(p, null, 2),
+    filename: `ragnar-rocket-${p.name.replace(/[^\w.-]+/g, '-')}.json`,
+  });
+}
+
+$('shareServer').onclick = async () => {
+  if (!editorOpen) return;
+  const p = buildProfile();
+  try {
+    const reply = await api('export', p);
+    const link = typeof reply === 'string' ? reply : (reply && reply.link) || '';
+    if (!link) throw Error('This configuration could not be turned into a share link.');
+    await copyText(link, 'Share link copied.');
+  } catch (e) {
+    notice(e.message);
+  }
+};
+
+$('exportProfile').onclick = exportProfile;
+
+$('exportAll').onclick = () => {
+  const backup = { app: 'Ragnar-Rocket', format: 'profiles', version: 1, exportedAt: new Date().toISOString(), profiles: saved };
+  openExport('Export all profiles', `${saved.length} saved configuration${saved.length === 1 ? '' : 's'}.`, {
+    link: '',
+    json: JSON.stringify(backup, null, 2),
+    filename: 'ragnar-rocket-backup.json',
+  });
+};
+
+$('libClipboard').onclick = () => {
+  $('modal').close();
+  importFromClipboard();
+};
+$('libFile').onclick = () => $('importFile').click();
+$('addFile').onclick = () => $('importFile').click();
+$('importFile').onchange = async () => {
+  const file = $('importFile').files[0];
+  $('importFile').value = '';
+  if (!file) return;
+  if (file.size > 2 * 1024 * 1024) return notice('Select a file smaller than 2 MB.');
+  try {
+    const text = await file.text();
+    await importText(text, 'file');
+  } catch {
+    notice('Could not read that file.');
+  }
+};
+
+// ---------------------------------------------------------------- connectivity
 
 function formatRate(bytes) {
   let index = 0;
@@ -744,7 +1166,6 @@ function formatRate(bytes) {
 function rate(id, bytes) {
   [$(id).textContent, $(id + 'Unit').textContent] = formatRate(bytes);
 }
-let settingAuto = false;
 $('autoPing').onchange = async () => {
   if (state !== 'online') return;
   settingAuto = $('autoPing').disabled = true;
@@ -780,22 +1201,19 @@ function laneRow(id) {
 }
 function renderLanes(s, online, speed) {
   const stats = s.stats;
-  const lanes = new Map();
-  $('options').hidden = $('save').hidden = online;
-  $('heading').textContent = selected || (online ? 'Sessions' : 'Connection setup');
-  $('pingSessions').hidden = $('lanes').hidden = $('sessionStatus').hidden = !online;
+  $('sessionStatus').hidden = $('lanes').hidden = $('onlineControls').hidden = !online;
   $('pingSessions').disabled = !stats.online;
-  $('autoPing').disabled = settingAuto || (!online && state !== 'idle');
   if (online) {
     if (!settingAuto) $('autoPing').checked = stats.autoPing;
-    const status = `${routeName(s.mode)} · ${stats.online}/${s.sessions} online · ${stats.reconnecting} reconnecting`;
+    const status = `${modeNames[s.mode] || (s.mode || '')} · ${stats.online}/${s.sessions} online${stats.standby ? ` · ${stats.standby} standby` : ''}${stats.reconnecting ? ` · ${stats.reconnecting} reconnecting` : ''}`;
     if ($('sessionStatus').textContent !== status) $('sessionStatus').textContent = status;
     for (const lane of stats.lanes || []) {
       const row = laneRows.get(lane.id) || laneRow(lane.id);
       const before = last?.lanes.get(lane.id);
-      lanes.set(lane.id, lane);
+      laneRows.set(lane.id, lane);
       row.dataset.state = lane.state;
-      row.querySelector('.laneState').textContent = lane.state[0].toUpperCase() + lane.state.slice(1);
+      const stateText = lane.state === 'standby' ? 'Standby' : lane.state[0].toUpperCase() + lane.state.slice(1);
+      row.querySelector('.laneState').textContent = stateText;
       row.querySelector('.laneResolver').textContent = lane.resolver || '';
       row.querySelector('.laneDown').textContent = formatRate(speed('down', lane, before)).join(' ');
       row.querySelector('.laneUp').textContent = formatRate(speed('up', lane, before)).join(' ');
@@ -807,13 +1225,14 @@ function renderLanes(s, online, speed) {
     }
   }
   for (const [id, row] of laneRows) {
-    if (!lanes.has(id)) {
+    if (!online || !(s.stats.lanes || []).some((lane) => lane.id === id)) {
       row.remove();
       laneRows.delete(id);
     }
   }
-  return lanes;
+  return new Map((s.stats.lanes || []).map((lane) => [lane.id, lane]));
 }
+
 function render(s) {
   info = s;
   state = s.state;
@@ -823,7 +1242,7 @@ function render(s) {
   $('state').textContent = {
     idle: 'Disconnected',
     starting: 'Connecting…',
-    online: s.stats.online ? (s.vpn ? 'VPN running' : 'Proxy ready') : (s.stats.reconnecting ? 'Reconnecting…' : 'Connecting…'),
+    online: s.stats.online ? 'VPN running' : s.stats.reconnecting ? 'Reconnecting…' : 'Connecting…',
     stopping: 'Disconnecting…',
   }[state];
   $('action').textContent = {
@@ -832,9 +1251,6 @@ function render(s) {
     online: 'Disconnect',
     stopping: 'Stopping…',
   }[state];
-  $('options').disabled = $('profiles').disabled = !idle;
-  $('save').disabled = !idle;
-  $('power').disabled = busy || state === 'stopping';
   $('version').textContent = 'v' + s.version;
   $('timer').textContent = [
     Math.floor(s.seconds / 3600),
@@ -843,6 +1259,7 @@ function render(s) {
   ]
     .map((n) => String(n).padStart(2, '0'))
     .join(':');
+  $('autoPing').disabled = settingAuto || !online;
   const learned = (s.stats.lanes || []).map((lane) => lane.hostKey).find(Boolean) || '';
   const unpinned = !$('fingerprint').value.trim();
   $('hostKeyNote').hidden = !(online && learned && unpinned);
@@ -850,23 +1267,31 @@ function render(s) {
     $('pinHostKey').dataset.key = learned;
     $('hostKeyText').textContent = `This server presented ${learned}. Pin it so a different key is refused next time.`;
   }
-  const active = saved.find((p) => p.id && p.id === s.active);
-  $('route').textContent = active
-    ? `${active.name} · ${describe(active).text}`
-    : routeName(s.mode || $('transport').value);
+  if (online || state === 'starting' || state === 'stopping') {
+    const active = saved.find((p) => p.id && p.id === s.active);
+    $('route').textContent = active ? `${active.name} · ${describe(active).text}` : modeNames[s.mode] || s.mode || '';
+  } else {
+    updateRouteText();
+  }
   const now = performance.now();
-  const speed = (key, current, previous) => online && previous
-    ? Math.max(0, (1000 * (current[key] - previous[key])) / Math.max(1, now - last.time)) : 0;
+  const speed = (key, current, previous) =>
+    online && previous ? Math.max(0, (1000 * (current[key] - previous[key])) / Math.max(1, now - last.time)) : 0;
   for (const key of ['down', 'up']) rate(key, speed(key, s.stats, last));
   const lanes = renderLanes(s, online, speed);
   last = online ? { time: now, ...s.stats, lanes } : null;
   $('activity').textContent = online
     ? `${s.stats.active} active flow${s.stats.active === 1 ? '' : 's'}`
-    : android ? 'Android' : s.admin ? 'Administrator' : 'Standard user';
+    : android
+      ? 'Android'
+      : s.admin
+        ? 'Administrator'
+        : 'Standard user';
   if (s.error && knownError !== s.error) notice(s.error);
   knownError = s.error;
-  updateRouting();
+  refreshLayout();
+  if (idle && editorOpen) $('editorTitle').textContent = selected || 'New configuration';
 }
+
 async function refresh() {
   const seq = ++generation;
   clearTimeout(timer);
@@ -883,27 +1308,25 @@ async function refresh() {
     rate('up', 0);
     rate('down', 0);
     $('activity').textContent = 'Connection status unknown';
-    $('sessionStatus').hidden = $('lanes').hidden = $('pingSessions').hidden = true;
+    $('sessionStatus').hidden = $('lanes').hidden = $('onlineControls').hidden = true;
     $('autoPing').disabled = true;
     $('state').textContent = 'App unavailable';
     $('power').disabled = $('options').disabled = $('save').disabled = $('profiles').disabled = true;
     $('action').textContent = 'Offline';
-    notice(
-      e instanceof TypeError
-        ? 'Cannot reach the local app. Reopen Ragnar-Rocket if it has stopped.'
-        : e.message,
-    );
+    notice(e instanceof TypeError ? 'Cannot reach the local app. Reopen Ragnar-Rocket if it has stopped.' : e.message);
   } finally {
-    if (token && seq === generation)
+    if ((token || android) && seq === generation)
       timer = setTimeout(refresh, ['starting', 'stopping'].includes(state) ? 300 : 1000);
   }
 }
+
 form.onsubmit = async (e) => {
   e.preventDefault();
   if (busy || !['idle', 'starting', 'online'].includes(state)) return;
   const connecting = state === 'idle';
-  const p = connecting ? collect(true) : {};
-  if (!p) return;
+  if (connecting && !editorOpen) return;
+  const p = connecting ? buildProfile() : {};
+  if (connecting && !p.name) p.name = suggestName(p);
   busy = true;
   ++generation;
   clearTimeout(timer);
@@ -919,23 +1342,191 @@ form.onsubmit = async (e) => {
     refresh();
   }
 };
-if (android) {
-  document.querySelector('input[value="vpn"]').defaultChecked = true;
-  $('vpnLabel').textContent = 'Android VPN';
-  $('saveHint').textContent = 'Encrypted on this device with Android Keystore. Includes any link and password you entered.';
-  $('guideTitle').textContent = 'Connect your device';
-  $('routeGuide').textContent = 'Select Android VPN and allow the system request to route traffic from other apps. Local proxy works with apps configured for SOCKS5. You can leave the dashboard and disconnect from the notification.';
-  const current = JSON.parse(android.call('current', '{}')).value;
-  if (current) load(current);
-  else modes();
-} else modes();
-adjust($('sessions').value);
-$('save').disabled = $('profiles').disabled = true;
-refresh();
-if (token)
-  api('profiles')
-    .then(profiles)
-    .catch((e) => notice(e.message));
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && !busy && token) refresh();
+
+// ---------------------------------------------------------------- events
+
+function reveal(button, visible) {
+  const field = button.dataset.reveal;
+  $(field).type = visible ? 'text' : 'password';
+  button.setAttribute('aria-label', (visible ? 'Hide ' : 'Show ') + field);
+  button.textContent = '';
+  button.append(icon(visible ? 'eye-off' : 'eye'));
+}
+document.querySelectorAll('[data-reveal]').forEach((button) => {
+  button.onclick = () => reveal(button, $(button.dataset.reveal).type === 'password');
 });
+
+$('addConfig').onclick = () => {
+  $('addChoice').hidden = false;
+  $('addIdle').hidden = true;
+};
+$('addCancel').onclick = () => {
+  $('addChoice').hidden = true;
+  $('addIdle').hidden = false;
+};
+$('addManual').onclick = startManual;
+$('addClipboard').onclick = importFromClipboard;
+
+$('editorBack').onclick = () => {
+  showEmpty();
+  notice('');
+};
+$('transportBack').onclick = () => showScreen('main');
+$('tlsBack').onclick = () => showScreen('main');
+
+$('typeRow').onclick = () =>
+  openPicker(
+    'Type',
+    TYPE_ORDER.map((key) => ({ value: key, label: TYPES[key].label, sub: TYPES[key].sub })),
+    draft.type,
+    (value) => {
+      const before = TYPES[draft.type].family;
+      const after = TYPES[value].family;
+      draft.type = value;
+      if (before !== after) {
+        draft.transport = after === 'xray' ? 'websocket' : after === 'ssh' ? 'direct' : 'none';
+        draft.underlay = 'direct';
+        draft.tls = 'none';
+      }
+      renderSummary();
+    },
+  );
+
+$('transportRow').onclick = () => {
+  showScreen('transport');
+};
+$('transportRowSsh').onclick = () => showScreen('transport');
+$('tlsRow').onclick = () => showScreen('tls');
+$('udpRow').onclick = () =>
+  openPicker('UDP Relay', UDP_OPTIONS, draft.udpRelay, (value) => {
+    draft.udpRelay = value;
+    renderSummary();
+  });
+$('trNameRow').onclick = () =>
+  openPicker('Transport', TRANSPORTS, draft.transport, (value) => {
+    draft.transport = value;
+    if (value === 'mkcp' && !draft.headerType) draft.headerType = 'none';
+    renderSummary();
+  });
+$('underlayRow').onclick = () =>
+  openPicker('Tunnel underlay', UNDERLAYS, draft.underlay, (value) => {
+    draft.underlay = value;
+    renderSummary();
+  });
+$('sshTrNameRow').onclick = () =>
+  openPicker('Transport', SSH_TRANSPORTS, draft.sshTransport, (value) => {
+    draft.sshTransport = value;
+    renderSummary();
+  });
+$('sshTlsRow').onclick = () =>
+  openPicker('TLS mode', SSH_TLS, draft.sshTls, (value) => {
+    draft.sshTls = value;
+    renderSummary();
+  });
+$('trXhttpModeRow').onclick = () =>
+  openPicker('XHTTP mode', XHTTP_MODES, draft.xhttpMode, (value) => {
+    draft.xhttpMode = value;
+    renderSummary();
+  });
+$('trHeaderTypeRow').onclick = () =>
+  openPicker('Header Type', HEADER_TYPES, draft.headerType, (value) => {
+    draft.headerType = value;
+    renderSummary();
+  });
+$('fragmentRow').onclick = () =>
+  openPicker('Fragment', FRAGMENT_OPTIONS, draft.fragment, (value) => {
+    draft.fragment = value;
+    renderSummary();
+  });
+
+$('tlsOn').onchange = () => {
+  if ($('tlsOn').checked) draft.tls = draft.tls === 'reality' ? 'reality' : 'tls';
+  else draft.tls = 'none';
+  renderSummary();
+};
+$('realityOn').onchange = () => {
+  if ($('realityOn').checked) {
+    $('tlsOn').checked = true;
+    draft.tls = 'reality';
+  } else draft.tls = 'tls';
+  renderSummary();
+};
+
+$('certFile').onchange = async () => {
+  const file = $('certFile').files[0];
+  $('certFile').value = '';
+  if (!file) return;
+  if (file.size > 32000) return notice('Select a certificate smaller than 32 KB.');
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    $('cert').value = bytes[0] === 48 ? btoa(String.fromCharCode(...bytes)) : new TextDecoder().decode(bytes).trim();
+  } catch {
+    notice('Could not open this certificate. Paste its contents instead.');
+  }
+};
+
+function adjust(value, fromInput = false) {
+  const n = Math.min(32, Math.max(1, Math.round(Number(value)) || 1));
+  if (!fromInput) $('sessions').value = n;
+  $('slider').value = n;
+  $('slider').style.setProperty('--position', ((n - 1) * 100) / 31 + '%');
+  $('minus').disabled = n === 1;
+  $('plus').disabled = n === 32;
+}
+$('slider').oninput = () => adjust($('slider').value);
+$('sessions').oninput = () => adjust($('sessions').value, true);
+$('sessions').onchange = () => adjust($('sessions').value);
+$('minus').onclick = () => adjust(Number($('sessions').value) - 1);
+$('plus').onclick = () => adjust(Number($('sessions').value) + 1);
+
+for (const id of ['proxy', 'extra']) $(id).oninput = updateHints;
+
+$('pinHostKey').onclick = async () => {
+  const key = $('pinHostKey').dataset.key;
+  if (!key) return;
+  $('fingerprint').value = key;
+  $('hostKeyNote').hidden = true;
+  const profile = saved.find((p) => p.id && p.id === selectedID);
+  if (!profile) return notice('Key filled in. Save the configuration to keep it.', true);
+  try {
+    profiles(await api('save', { ...profile, fingerprint: key }));
+    notice('Key pinned to this profile.', true);
+  } catch (error) {
+    notice(error.message);
+  }
+};
+
+if (android) {
+  $('guideTitle').textContent = 'Connect your device';
+  $('routeGuide').textContent =
+    'The Android VPN routes traffic from every app through Ragnar-Rocket. Allow the system request when you connect; you can leave the dashboard and disconnect from the notification.';
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !busy && (token || android)) refresh();
+});
+
+(async function init() {
+  adjust($('sessions').value);
+  renderSummary();
+  refreshLayout();
+  if (token) {
+    try {
+      profiles(await api('profiles'));
+    } catch (e) {
+      notice(e.message);
+    }
+  }
+  if (android) {
+    try {
+      const current = JSON.parse(android.call('current', '{}')).value;
+      if (current) await openProfileObject(current);
+      else showEmpty();
+    } catch {
+      showEmpty();
+    }
+  } else {
+    showEmpty();
+  }
+  refresh();
+})();

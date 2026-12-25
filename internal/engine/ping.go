@@ -150,16 +150,6 @@ func PingProfile(ctx context.Context, p Profile) (int64, error) {
 		if u.Port() == "" {
 			target = net.JoinHostPort(u.Hostname(), "443")
 		}
-	case "local":
-		if len(p.Endpoints) == 0 {
-			return -1, invalid
-		}
-		target = p.Endpoints[0]
-		host, _, _ := net.SplitHostPort(target)
-		if !validEndpoint(target) || !(net.ParseIP(host).IsLoopback() || strings.EqualFold(host, "localhost")) {
-			return -1, invalid
-		}
-		return timedProbe(ctx, 4*time.Second, socksProbe(target))
 	case "ssh", "tls", "ws", "xray":
 		if p.Proxy != "" {
 			u, err := url.Parse(p.Proxy)
