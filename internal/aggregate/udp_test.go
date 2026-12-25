@@ -135,7 +135,14 @@ func TestUDPSessionIsolation(t *testing.T) {
 	roundtrip(b, 200)
 	roundtrip(dial("192.0.2.3:443"), 1250)
 	until := time.Now().Add(time.Second)
-	for s.Stats().Down != 2850 && time.Now().Before(until) {
+	for {
+		st := s.Stats()
+		if st.Up == 2850 && st.Down == 2850 && lanes[0].Up.Load() == 1280 && lanes[1].Down.Load() == 1570 {
+			break
+		}
+		if !time.Now().Before(until) {
+			break
+		}
 		time.Sleep(time.Millisecond)
 	}
 	if count[0].Load() != 2 || count[1].Load() != 3 || s.Stats().Up != 2850 || s.Stats().Down != 2850 || lanes[0].Up.Load() != 1280 || lanes[1].Down.Load() != 1570 {

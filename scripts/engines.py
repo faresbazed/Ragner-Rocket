@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
+import time
 import urllib.request
 import zipfile
 
@@ -78,8 +79,18 @@ def verified(url, cache_path, expected):
         raw = cache_path.read_bytes()
     else:
         print('Downloading', cache_path.name, flush=True)
-        with urllib.request.urlopen(url, timeout=60) as r:
-            raw = r.read(64 * 1024 * 1024)
+        raw = None
+        for attempt in range(1, 5):
+            try:
+                with urllib.request.urlopen(url, timeout=60) as r:
+                    raw = r.read(64 * 1024 * 1024)
+                break
+            except Exception as error:  # transient GitHub 5xx / rate limits on shared runners
+                if attempt == 4:
+                    raise SystemExit(f'Download failed for {cache_path.name}: {error}')
+                wait = 3 * attempt
+                print(f'Retry {attempt} for {cache_path.name} in {wait}s: {error}', flush=True)
+                time.sleep(wait)
     if hashlib.sha256(raw).hexdigest() != expected:
         raise SystemExit(f'Invalid SHA-256 for {cache_path.name}; refusing to bundle it')
     if not cached:
