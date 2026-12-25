@@ -62,6 +62,15 @@ public final class MainActivity extends Activity {
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
         settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        // Strictly vertical layout: no pinch zoom, no wide viewport and no
+        // horizontal scrolling in the dashboard.
+        settings.setSupportZoom(false);
+        settings.setBuiltInZoomControls(false);
+        settings.setDisplayZoomControls(false);
+        settings.setUseWideViewPort(false);
+        settings.setLoadWithOverviewMode(false);
+        web.setHorizontalScrollBarEnabled(false);
+        web.setOverScrollMode(View.OVER_SCROLL_NEVER);
         // Serve only packaged files. Every other request receives an empty response.
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest request) { return true; }
@@ -109,7 +118,7 @@ public final class MainActivity extends Activity {
     private void connect(RocketService.Connection c) {
         pending = c;
         try {
-            Intent permission = c.vpn ? VpnService.prepare(this) : null;
+            Intent permission = VpnService.prepare(this);
             if (permission != null) startActivityForResult(permission, VPN);
             else startTunnel();
         } catch (RuntimeException e) {
@@ -190,8 +199,6 @@ public final class MainActivity extends Activity {
                     case "save": case "profiles": case "delete":
                         result = Profiles.update(MainActivity.this, op, p); break;
                     case "connect":
-                        if (p.optBoolean("vpn") && p.optString("mode").equals("local"))
-                            return error("External endpoints require local proxy mode.");
                         RocketService.Connection c = RocketService.reserve(p);
                         runOnUiThread(() -> {
                             if (isFinishing() || isDestroyed()) RocketService.denied(c, "Connection cancelled.");
@@ -203,11 +210,22 @@ public final class MainActivity extends Activity {
                     case "paste":
                         ClipData clip = getSystemService(ClipboardManager.class).getPrimaryClip();
                         if (clip == null || clip.getItemCount() == 0 || clip.getItemAt(0).getText() == null)
-                            return error("Copy your share link first.");
+                            return error("Copy a share link or backup first.");
                         result = clip.getItemAt(0).getText().toString(); break;
                     case "copy":
-                        getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("SOCKS5", p.getString("address")));
+                        getSystemService(ClipboardManager.class).setPrimaryClip(
+                            ClipData.newPlainText("Ragnar-Rocket", p.getString("text")));
                         break;
+                    case "parse":
+                    case "export": {
+                        byte[] request = raw.getBytes(StandardCharsets.UTF_8);
+                        byte[] reply = op.equals("parse") ? Native.importProfiles(request) : Native.exportProfile(request);
+                        if (reply == null) return error("The configuration could not be processed.");
+                        JSONObject env = new JSONObject(new String(reply, StandardCharsets.UTF_8));
+                        if (!env.optBoolean("ok")) return error(env.optString("error", "The configuration could not be processed."));
+                        result = env.get("value");
+                        break;
+                    }
                     default: return error("Unknown action.");
                 }
                 return new JSONObject().put("value", result == null ? JSONObject.NULL : result).toString();

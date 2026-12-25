@@ -116,26 +116,43 @@ func TestSSHSessionPool(t *testing.T) {
 						return
 					}
 					go ssh.DiscardRequests(requests)
-					body, _ := io.ReadAll(stream)
-					stream.Write(append([]byte{byte(i)}, body...))
-					stream.Close()
+					go func() {
+						defer stream.Close()
+						stream.Write([]byte{byte(i)})
+						io.Copy(stream, stream)
+					}()
 				}
 			}()
 		}
 	}()
 	p := Profile{Mode: "ssh", Sessions: 2, Port: freePort(t), Username: "demo", Password: "demo", Host: "127.0.0.1", SSHPort: portOf(ln), Fingerprint: ssh.FingerprintSHA256(signer.PublicKey())}
 	r := run(t, p)
+	// One session starts; a second joins when concurrent streams need it.
+	if s := r.Stats(); s.Online != 1 || s.Standby != 1 {
+		t.Fatalf("expected one online and one standby session: %+v", s)
+	}
 	ids := map[byte]int{}
-	for range 4 {
+	open := func() net.Conn {
 		c := dial(t, p.Port, "example.invalid:443")
 		c.Write([]byte("demo"))
-		c.(*net.TCPConn).CloseWrite()
-		response, e := io.ReadAll(c)
-		if e != nil || len(response) != 5 || string(response[1:]) != "demo" {
+		response := make([]byte, 5)
+		if _, e := io.ReadFull(c, response); e != nil || string(response[1:]) != "demo" {
 			t.Fatalf("incomplete response %q %v", response, e)
 		}
 		ids[response[0]]++
+		return c
 	}
+	open()
+	open()
+	deadline := time.Now().Add(4 * time.Second)
+	for r.Stats().Online < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if r.Stats().Online != 2 {
+		t.Fatalf("traffic did not grow the pool: %+v", r.Stats())
+	}
+	open()
+	open()
 	if ids[1] != 2 || ids[2] != 2 || logins.Load() != 2 {
 		t.Fatalf("unexpected sessions: %v", ids)
 	}
@@ -149,7 +166,15 @@ func TestSSHSessionPool(t *testing.T) {
 	}
 	c := dial(t, p.Port, "example.invalid:443")
 	r.Close()
-	if _, e := c.Read(make([]byte, 1)); e == nil {
+	closed := false
+	var probe [8]byte
+	for range 64 {
+		if _, e := c.Read(probe[:]); e != nil {
+			closed = true
+			break
+		}
+	}
+	if !closed {
 		t.Fatal("active stream survived disconnect")
 	}
 	if s := r.Stats(); s.Running || s.Active != 0 {

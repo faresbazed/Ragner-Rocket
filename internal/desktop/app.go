@@ -30,12 +30,11 @@ import (
 //go:embed ui/*
 var assets embed.FS
 
-const Version = "0.4.6"
+const Version = "0.5.0"
 
 type profile struct {
 	engine.Profile
-	ID  string `json:"id"`
-	VPN bool   `json:"vpn"`
+	ID string `json:"id"`
 }
 
 // newID gives a saved profile an identity that survives renaming and editing.
@@ -59,20 +58,11 @@ type controller struct {
 }
 
 func (c *controller) connect(root context.Context, p profile) error {
-	if p.Mode == "local" {
-		p.Sessions = len(p.Endpoints)
-		if p.VPN {
-			return errors.New("Choose Local proxy for externally managed SOCKS endpoints.")
-		}
-	}
 	if p.Sessions < 1 || p.Sessions > 32 {
 		return errors.New("Choose between 1 and 32 sessions.")
 	}
-	if p.Port < 1024 || p.Port > 65535 {
-		return errors.New("Choose a local port from 1024 to 65535.")
-	}
-	if p.VPN && !admin() {
-		return errors.New("For VPN mode, exit and right-click Ragnar-Rocket → Run as administrator. Or choose Local proxy.")
+	if !admin() {
+		return errors.New("Ragnar-Rocket routes every app through a Windows VPN. Exit, right-click the app and choose Run as administrator.")
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -92,8 +82,8 @@ func (c *controller) connect(root context.Context, p profile) error {
 func (c *controller) serve(ctx context.Context, cancel context.CancelFunc, p profile, done chan struct{}) {
 	var vpn *winvpn.VPN
 	run, err := engine.Start(ctx, p.Profile)
-	if err == nil && ctx.Err() == nil && p.VPN {
-		vpn, err = winvpn.Start(ctx, c.dir, p.Port, p.Mode, p.Resolver, run.UDPEnabled(), p.Profile.UpstreamHosts()...)
+	if err == nil && ctx.Err() == nil {
+		vpn, err = winvpn.Start(ctx, c.dir, run.Port(), p.Mode, p.Resolver, run.UDPEnabled(), p.Profile.UpstreamHosts()...)
 	}
 	if err == nil && ctx.Err() == nil {
 		c.mu.Lock()
@@ -111,7 +101,7 @@ func (c *controller) serve(ctx context.Context, cancel context.CancelFunc, p pro
 				break loop
 			case <-t.C:
 				if !run.Stats().Running || (vpn != nil && !vpn.Running()) {
-					err = errors.New("The local proxy or VPN adapter stopped. Reconnect to start it again.")
+					err = errors.New("The VPN adapter stopped. Reconnect to start it again.")
 					break loop
 				}
 			}
@@ -141,7 +131,7 @@ func (c *controller) serve(ctx context.Context, cancel context.CancelFunc, p pro
 }
 func cleanError(err error, p profile) string {
 	s := err.Error()
-	for _, v := range []string{p.Link, p.UUID, p.Password, p.PrivateKey, p.KeyPassphrase, p.Proxy, p.Cert, p.Payload} {
+	for _, v := range []string{p.Link, p.UUID, p.Password, p.PrivateKey, p.KeyPassphrase, p.Proxy, p.Cert, p.Payload, p.PBK} {
 		if v != "" {
 			s = strings.ReplaceAll(s, v, "[hidden]")
 		}
@@ -177,11 +167,13 @@ func (c *controller) status() any {
 	defer c.mu.Unlock()
 	var stats engine.Stats
 	seconds := 0
+	port := 0
 	if c.run != nil {
 		stats = c.run.Stats()
 		seconds = int(time.Since(c.start) / time.Second)
+		port = c.run.Port()
 	}
-	return map[string]any{"version": Version, "windows": runtime.GOOS == "windows", "admin": admin(), "state": c.state, "error": c.problem, "stats": stats, "seconds": seconds, "port": c.current.Port, "mode": c.current.Mode, "sessions": c.current.Sessions, "vpn": c.current.VPN, "active": c.active}
+	return map[string]any{"version": Version, "windows": runtime.GOOS == "windows", "admin": admin(), "state": c.state, "error": c.problem, "stats": stats, "seconds": seconds, "port": port, "mode": c.current.Mode, "sessions": c.current.Sessions, "vpn": true, "active": c.active}
 }
 
 type vault struct {
@@ -353,13 +345,15 @@ func Run(parent context.Context) error {
 			case "profiles", "save", "delete":
 				val, problem = v.update(op, p)
 			case "parse":
-				// Read a share link into the editable fields so the dashboard
-				// can show it and let every value be changed afterwards.
-				fields, err := engine.Inspect(p.Link)
-				if err != nil {
-					problem = err
-				} else {
-					val = fields
+				// Read links, a backup or an Xray configuration into editable
+				// profile fields so the dashboard can show and change everything.
+				val, problem = engine.ImportProfiles(p.Link)
+			case "export":
+				// Write the current profile back as a share link.
+				var link string
+				link, problem = engine.ExportLink(p.Profile)
+				if problem == nil {
+					val = map[string]string{"link": link}
 				}
 			default:
 				http.NotFound(w, r)

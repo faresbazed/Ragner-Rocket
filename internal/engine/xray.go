@@ -25,11 +25,13 @@ type peer struct {
 	protocol, host, network, wsHost, path, sni string
 	port                                       int
 	secure, reality                            bool
-	fp, flow, service, header, seed            string
+	fp, flow, service, header, seed, name      string
 	pubkey, shortID, spiderX                   string
-	xhttpMode                                  string
+	authority, xhttpMode, extra                string
 	alpn                                       []string
 	multi, udp                                 bool
+	tfo, http2                                 bool
+	ech, fragment                              string
 	ed                                         int
 	settings                                   dict
 	headers                                    http.Header
@@ -70,6 +72,20 @@ func splitList(s string) []string {
 }
 
 func parseLink(link string) (peer, error) {
+	p, err := parseLinkFields(link)
+	if err != nil {
+		return p, err
+	}
+	if err := p.normalize(); err != nil {
+		return peer{}, err
+	}
+	return p, nil
+}
+
+// parseLinkFields reads a share link into fields without validating the
+// transport, so the editor can show and correct an imported configuration
+// whose transport is unsupported. normalize is still required before use.
+func parseLinkFields(link string) (peer, error) {
 	link = strings.TrimSpace(link)
 	if len(link) > maxLink {
 		return peer{}, badLink
@@ -78,24 +94,26 @@ func parseLink(link string) (peer, error) {
 		return parseVMess(encoded)
 	}
 	u, err := url.Parse(link)
-	if err != nil || (u.User == nil && u.Scheme != "socks") || (u.User != nil && u.User.Username() == "") {
+	if err != nil || (u.User == nil && u.Scheme != "socks" && u.Scheme != "http") || (u.User != nil && u.User.Username() == "") {
 		return peer{}, badLink
 	}
 	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
 		return peer{}, badLink
 	}
-	p := peer{protocol: strings.ToLower(u.Scheme), host: u.Hostname(), network: q.Get("type")}
+	p := peer{protocol: strings.ToLower(u.Scheme), host: u.Hostname(), network: q.Get("type"), name: strings.TrimSpace(u.Fragment)}
 	p.port, err = strconv.Atoi(u.Port())
 	if err != nil {
 		return peer{}, badLink
 	}
 	p.sni, p.wsHost, p.path = q.Get("sni"), q.Get("host"), q.Get("path")
 	p.fp, p.flow = q.Get("fp"), q.Get("flow")
-	p.service, p.multi = q.Get("serviceName"), truthy(q.Get("mode")) || q.Get("mode") == "multi"
+	p.service = q.Get("serviceName")
 	p.header, p.seed = q.Get("headerType"), q.Get("seed")
+	p.authority, p.extra = q.Get("authority"), q.Get("extra")
 	p.pubkey, p.shortID, p.spiderX = q.Get("pbk"), q.Get("sid"), q.Get("spx")
 	p.xhttpMode = q.Get("mode")
+	p.multi = truthy(p.xhttpMode) || p.xhttpMode == "multi"
 	p.alpn = splitList(q.Get("alpn"))
 	if ed, err := strconv.Atoi(q.Get("ed")); err == nil && ed >= 0 && ed <= 65535 {
 		p.ed = ed
@@ -135,8 +153,11 @@ func parseLink(link string) (peer, error) {
 			p.path = decoded
 		}
 	}
-	user := u.User.Username()
-	pass, hasPass := u.User.Password()
+	user, pass, hasPass := "", "", false
+	if u.User != nil {
+		user = u.User.Username()
+		pass, hasPass = u.User.Password()
+	}
 	switch p.protocol {
 	case "vless":
 		encryption := q.Get("encryption")
@@ -187,9 +208,6 @@ func parseLink(link string) (peer, error) {
 	default:
 		return peer{}, badLink
 	}
-	if err := p.normalize(); err != nil {
-		return peer{}, err
-	}
 	return p, nil
 }
 
@@ -201,18 +219,22 @@ func parseVMess(encoded string) (peer, error) {
 		return peer{}, badLink
 	}
 	var v struct {
-		Add, ID, Scy, Net, Host, Path, TLS, SNI, Alpn, Fp, Type string
-		Port, Aid                                               string
+		Add, ID, Scy, Net, Host, Path, TLS, SNI, Alpn, Fp, Type, Ps string
+		Port, Aid                                                   string
+		AllowInsecure                                               any
 	}
 	if json.Unmarshal(raw, &v) != nil || v.ID == "" || (v.Aid != "" && v.Aid != "0") {
 		return peer{}, badLink
 	}
-	p := peer{protocol: "vmess", host: v.Add, network: v.Net, wsHost: v.Host, path: v.Path, sni: v.SNI, header: v.Type, fp: v.Fp}
+	p := peer{protocol: "vmess", host: v.Add, network: v.Net, wsHost: v.Host, path: v.Path, sni: v.SNI, header: v.Type, fp: v.Fp, name: strings.TrimSpace(v.Ps)}
 	p.port, err = strconv.Atoi(strings.TrimSpace(v.Port))
 	if err != nil {
 		return peer{}, badLink
 	}
 	p.alpn = splitList(v.Alpn)
+	if f, ok := v.AllowInsecure.(bool); ok && f {
+		p.insecure = true
+	}
 	if p.network == "grpc" {
 		// vmess stores the gRPC service name in the path field.
 		p.service, p.path = v.Path, ""
@@ -230,9 +252,6 @@ func parseVMess(encoded string) (peer, error) {
 		return peer{}, badLink
 	}
 	p.settings = dict{"id": v.ID, "security": v.Scy}
-	if err := p.normalize(); err != nil {
-		return peer{}, err
-	}
 	return p, nil
 }
 
@@ -325,12 +344,29 @@ func (p *peer) normalize() error {
 		if len(p.service) > 256 || strings.ContainsAny(p.service, "\r\n") {
 			return errors.New("the gRPC service name in this link is not valid")
 		}
-	}
-	if p.network == "xhttp" || p.network == "splithttp" {
+		if p.xhttpMode == "multi" || truthy(p.xhttpMode) {
+			p.multi = true
+		}
+		p.xhttpMode = ""
+	} else if p.network == "xhttp" || p.network == "splithttp" {
 		switch p.xhttpMode {
 		case "", "auto", "packet-up", "stream-up", "stream-one":
 		default:
 			return errors.New("the XHTTP mode in this link is not valid")
+		}
+	} else {
+		p.xhttpMode = ""
+	}
+	if p.authority != "" && (len(p.authority) > 253 || strings.ContainsAny(p.authority, "\r\n \t")) {
+		return errors.New("the authority in this link is not valid")
+	}
+	if p.extra != "" {
+		if len(p.extra) > 8192 {
+			return errors.New("the XHTTP extra value is too long")
+		}
+		var extra map[string]any
+		if json.Unmarshal([]byte(p.extra), &extra) != nil || extra == nil {
+			return errors.New("the XHTTP extra value must be a JSON object")
 		}
 	}
 	if p.network == "kcp" && p.header != "" && p.header != "none" && p.header != "srtp" && p.header != "utp" && p.header != "wechat-video" && p.header != "dtls" && p.header != "wireguard" {
@@ -381,9 +417,17 @@ func (p peer) stream() dict {
 			tls["alpn"] = p.alpn
 		} else if p.network == "ws" {
 			tls["alpn"] = []string{"http/1.1"}
+		} else if p.http2 {
+			tls["alpn"] = []string{"h2"}
 		}
 		if p.fp != "" {
 			tls["fingerprint"] = p.fp
+		}
+		if p.ech != "" {
+			tls["echConfigList"] = p.ech
+		}
+		if p.fragment == "tlshello" {
+			tls["fragment"] = dict{"packets": "tlshello", "length": "100-200", "delay": "10-20"}
 		}
 		if p.verifyName != "" {
 			tls["verifyPeerCertByName"] = p.verifyName
@@ -393,6 +437,9 @@ func (p peer) stream() dict {
 		}
 		s["security"] = "tls"
 		s["tlsSettings"] = tls
+	}
+	if p.tfo {
+		s["sockopt"] = dict{"tcpFastOpen": true}
 	}
 	switch p.network {
 	case "ws":
@@ -409,11 +456,24 @@ func (p peer) stream() dict {
 	case "httpupgrade":
 		s["httpupgradeSettings"] = dict{"path": p.path, "host": p.wsHost}
 	case "grpc":
-		s["grpcSettings"] = dict{"serviceName": p.service, "multiMode": p.multi}
+		g := dict{"serviceName": p.service, "multiMode": p.multi}
+		if p.authority != "" {
+			g["authority"] = p.authority
+		}
+		s["grpcSettings"] = g
 	case "xhttp", "splithttp":
 		x := dict{"path": p.path, "host": p.wsHost}
 		if p.xhttpMode != "" {
 			x["mode"] = p.xhttpMode
+		}
+		if p.authority != "" {
+			x["authority"] = p.authority
+		}
+		if p.extra != "" {
+			var extra map[string]any
+			if json.Unmarshal([]byte(p.extra), &extra) == nil && extra != nil {
+				x["extra"] = extra
+			}
 		}
 		if len(p.headers) > 0 {
 			headers := map[string]string{}
@@ -494,6 +554,33 @@ func (q *peer) override(p Profile) {
 	if v := strings.TrimSpace(p.Path); v != "" {
 		q.path = v
 	}
+	if v := strings.TrimSpace(p.Authority); v != "" {
+		q.authority = v
+	}
+	if v := strings.TrimSpace(p.Extra); v != "" {
+		q.extra = v
+	}
+	if v := strings.TrimSpace(p.XHTTPMode); v != "" {
+		q.xhttpMode = v
+	}
+	if p.Multi {
+		q.multi = true
+	}
+	if v := strings.TrimSpace(p.HeaderType); v != "" {
+		q.header = v
+	}
+	if v := strings.TrimSpace(p.Seed); v != "" {
+		q.seed = v
+	}
+	if v := strings.TrimSpace(p.Method); v != "" && q.protocol == "shadowsocks" {
+		q.settings["method"] = v
+	}
+	if v := strings.TrimSpace(p.VMessSecurity); v != "" && q.protocol == "vmess" {
+		q.settings["security"] = v
+	}
+	if p.EarlyData > 0 {
+		q.ed = p.EarlyData
+	}
 	if v := strings.TrimSpace(p.ALPN); v != "" {
 		q.alpn = splitList(v)
 	}
@@ -527,6 +614,10 @@ func (q *peer) override(p Profile) {
 	if p.AllowInsecure {
 		q.insecure = true
 	}
+	q.tfo, q.ech, q.http2 = p.TFO, strings.TrimSpace(p.ECH), p.HTTP2
+	if p.Fragment == "tlshello" {
+		q.fragment = p.Fragment
+	}
 }
 
 // manualPeer builds an outbound from fields typed into the dashboard.
@@ -540,6 +631,7 @@ func manualPeer(p Profile) (peer, error) {
 	}
 	q := peer{
 		protocol:   strings.ToLower(strings.TrimSpace(p.Proto)),
+		name:       strings.TrimSpace(p.Name),
 		host:       host,
 		port:       p.ServerPort,
 		network:    strings.ToLower(strings.TrimSpace(p.Network)),
@@ -549,17 +641,32 @@ func manualPeer(p Profile) (peer, error) {
 		fp:         strings.TrimSpace(p.FP),
 		flow:       strings.TrimSpace(p.Flow),
 		service:    strings.TrimSpace(p.ServiceName),
+		authority:  strings.TrimSpace(p.Authority),
+		extra:      strings.TrimSpace(p.Extra),
+		xhttpMode:  strings.TrimSpace(p.XHTTPMode),
+		multi:      p.Multi,
+		header:     strings.TrimSpace(p.HeaderType),
+		seed:       strings.TrimSpace(p.Seed),
 		pubkey:     strings.TrimSpace(p.PBK),
 		shortID:    strings.TrimSpace(p.SID),
 		spiderX:    strings.TrimSpace(p.SPX),
 		alpn:       splitList(p.ALPN),
 		insecure:   p.AllowInsecure,
 		verifyName: strings.TrimSpace(p.VerifyName),
+		tfo:        p.TFO,
+		ech:        strings.TrimSpace(p.ECH),
+		http2:      p.HTTP2,
+		fragment:   strings.TrimSpace(p.Fragment),
+		ed:         p.EarlyData,
 	}
 	if q.flow == "none" {
 		q.flow = ""
 	}
-	switch strings.ToLower(strings.TrimSpace(p.Security)) {
+	security := strings.ToLower(strings.TrimSpace(p.Security))
+	if security == "" && q.protocol == "trojan" {
+		security = "tls"
+	}
+	switch security {
 	case "", "none":
 	case "tls":
 		q.secure = true
@@ -586,19 +693,30 @@ func manualPeer(p Profile) (peer, error) {
 		if credential == "" {
 			return peer{}, errors.New("enter the VMess UUID")
 		}
-		q.settings = dict{"id": credential, "security": "auto"}
+		security := strings.TrimSpace(p.VMessSecurity)
+		if security == "" {
+			security = "auto"
+		}
+		q.settings = dict{"id": credential, "security": security}
 	case "trojan":
 		if credential == "" {
 			return peer{}, errors.New("enter the Trojan password")
 		}
 		q.settings = dict{"password": credential}
 	case "ss", "shadowsocks":
-		method, password, err := shadowsocksCredentials(credential)
-		if err != nil {
-			return peer{}, err
-		}
 		q.protocol = "shadowsocks"
-		q.settings = dict{"method": method, "password": password}
+		if method := strings.TrimSpace(p.Method); method != "" {
+			if credential == "" {
+				return peer{}, errors.New("enter the Shadowsocks password")
+			}
+			q.settings = dict{"method": method, "password": credential}
+		} else {
+			method, password, err := shadowsocksCredentials(credential)
+			if err != nil {
+				return peer{}, err
+			}
+			q.settings = dict{"method": method, "password": password}
+		}
 	case "anytls":
 		if credential == "" {
 			return peer{}, errors.New("enter the AnyTLS password")
@@ -618,11 +736,18 @@ func manualPeer(p Profile) (peer, error) {
 
 // Inspect turns a share link into the editable fields of a profile, so the
 // dashboard can show what a link contains and let it be changed afterwards.
+// It keeps a parsed configuration even when its transport is unsupported, so
+// the editor can open it and the user can fix the transport.
 func Inspect(link string) (map[string]any, error) {
-	p, err := parseLink(link)
+	p, err := inspectPeer(link)
 	if err != nil {
 		return nil, err
 	}
+	return inspectFields(p), nil
+}
+
+// inspectFields presents a parsed peer as the editable profile fields.
+func inspectFields(p peer) map[string]any {
 	security := "none"
 	switch {
 	case p.reality:
@@ -630,26 +755,72 @@ func Inspect(link string) (map[string]any, error) {
 	case p.secure:
 		security = "tls"
 	}
-	return map[string]any{
+	method, password := "", credential(p)
+	if p.protocol == "shadowsocks" {
+		method, password = text(p.settings["method"]), text(p.settings["password"])
+	}
+	vmessSecurity := ""
+	if p.protocol == "vmess" {
+		vmessSecurity = text(p.settings["security"])
+	}
+	fields := map[string]any{
 		"proto":         p.protocol,
 		"serverHost":    p.host,
 		"serverPort":    p.port,
-		"uuid":          credential(p),
+		"uuid":          password,
+		"method":        method,
 		"encryption":    text(p.settings["encryption"]),
+		"vmessSecurity": vmessSecurity,
 		"network":       p.network,
 		"path":          p.path,
 		"hostHeader":    p.wsHost,
+		"authority":     p.authority,
+		"serviceName":   p.service,
+		"xhttpMode":     p.xhttpMode,
+		"multi":         p.multi,
+		"headerType":    p.header,
+		"seed":          p.seed,
+		"extra":         p.extra,
 		"sni":           p.sni,
 		"security":      security,
 		"alpn":          strings.Join(p.alpn, ","),
 		"fp":            p.fp,
 		"flow":          p.flow,
-		"serviceName":   p.service,
 		"pbk":           p.pubkey,
 		"sid":           p.shortID,
 		"spx":           p.spiderX,
+		"verifyName":    p.verifyName,
 		"allowInsecure": p.insecure,
-	}, nil
+		"earlyData":     p.ed,
+	}
+	if p.name != "" {
+		fields["name"] = p.name
+	}
+	return fields
+}
+
+// inspectPeer parses and fills display defaults without rejecting a transport
+// that Xray no longer offers; connecting still validates the full profile.
+func inspectPeer(link string) (peer, error) {
+	p, err := parseLinkFields(link)
+	if err != nil {
+		return p, err
+	}
+	if err := p.normalize(); err != nil {
+		if p.network == "" {
+			p.network = "tcp"
+		}
+		if p.wsHost == "" {
+			p.wsHost = p.host
+		}
+		if p.sni == "" {
+			p.sni = p.host
+		}
+		if p.path == "" {
+			p.path = "/"
+		}
+	}
+	return p, nil
 }
 
 func text(v any) string {

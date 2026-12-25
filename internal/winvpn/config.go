@@ -52,12 +52,7 @@ type object = map[string]any
 
 func settings(executable, dir string, socksPort int, mode, resolver string, allowUDP bool, upstream ...string) ([]byte, error) {
 	if socksPort < 1 || socksPort > 65535 {
-		return nil, errors.New("invalid local proxy port")
-	}
-	// A foreign SOCKS process needs its own routing exclusions. We do not know
-	// which executable it is, so keep this mode local instead of looping it.
-	if mode == "local" {
-		return nil, errors.New("select Local proxy for externally managed SOCKS endpoints")
+		return nil, errors.New("invalid internal bridge port")
 	}
 	programs := []string{executable}
 	if strings.Contains(mode, "xray") {

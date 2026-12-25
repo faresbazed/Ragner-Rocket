@@ -13,7 +13,7 @@ var consoleLock sync.Mutex
 func available() error {
 	admin, _, _ := syscall.NewLazyDLL("shell32.dll").NewProc("IsUserAnAdmin").Call()
 	if admin == 0 {
-		return errors.New("Windows VPN needs administrator access. Right-click Ragnar-Rocket and choose Run as administrator, or use Local proxy")
+		return errors.New("Ragnar-Rocket needs administrator access for the Windows VPN. Right-click the app and choose Run as administrator.")
 	}
 	return nil
 }
