@@ -1,0 +1,194 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (Go, dashboard UI)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Go tests
+        run: go test -count=1 ./...
+
+      - name: Android tunnel tests
+        run: go -C android/tunnel test -count=1 ./...
+
+      - name: Dashboard JS syntax
+        run: node --check internal/desktop/ui/app.js
+
+      - name: Dashboard browser tests (desktop, 390px, 360px, Android bridge, retries)
+        run: |
+          cd ui-tests
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+          npm test
+
+  windows:
+    name: Windows (Go, portable EXE, sing-box config check)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Go vet and tests
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Build portable Windows EXE with pinned engines
+        run: python scripts/build.py
+
+      - name: Verify EXE and validate the tunnel config with sing-box
+        shell: pwsh
+        run: |
+          $exe = Get-Item dist/ragnar-rocket-windows-amd64.exe
+          if ($exe.Length -lt 20MB) { throw "Portable EXE is too small: $($exe.Length) bytes" }
+          if (-not (Test-Path dist/ragnar-rocket-windows-amd64.exe.sha256)) { throw "Missing checksum file" }
+          $sha = (Get-FileHash dist/ragnar-rocket-windows-amd64.exe -Algorithm SHA256).Hash.ToLower()
+          $recorded = ((Get-Content dist/ragnar-rocket-windows-amd64.exe.sha256 -Raw).Trim() -split '\s+')[0]
+          if ($sha -ne $recorded) { throw "Checksum file does not match the EXE: $recorded vs $sha" }
+          Write-Host "Built $($exe.Length) bytes, SHA-256 $sha"
+
+          Expand-Archive -Force internal/desktop/bundle/engines.zip engines
+          $env:RAGNAR_SINGBOX_CHECK = (Resolve-Path engines/sing-box.exe).Path
+          & $env:RAGNAR_SINGBOX_CHECK version
+          go test -count=1 -v ./internal/winvpn
+
+  changes:
+    name: Detect Android-affecting changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      android: ${{ steps.diff.outputs.android }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: diff
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "android=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+            head="${{ github.event.pull_request.head.sha }}"
+          else
+            base="${{ github.event.before }}"
+            head="${{ github.sha }}"
+          fi
+          changed="$(git diff --name-only "$base" "$head" 2>/dev/null || true)"
+          if [ -z "$changed" ]; then
+            echo "could not diff $base..$head; running the Android build" >&2
+            echo "android=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "$changed" | sed 's/^/changed: /'
+          if echo "$changed" | grep -qE '^(android/|scripts/|go\.mod$|go\.sum$|\.github/workflows/ci\.yml$)'; then
+            echo "android=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "android=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  android:
+    name: Android APK (debug-signed, no repository keystore)
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK platform, build-tools and NDK r28c
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+
+      - name: Stage pinned Android engine binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p android-ci
+          gh release download v0.4.6 -R "$GITHUB_REPOSITORY" -p ragnar-rocket-android.apk -D android-ci --clobber
+          python3 scripts/ci_android_engines.py android-ci/ragnar-rocket-android.apk android-ci/engines
+
+      - name: Build debug-signed APK
+        run: |
+          keytool -genkeypair -keystore android-ci/ci-debug.p12 -storetype PKCS12 \
+            -storepass ci-debug-pass -keypass ci-debug-pass -alias ci-local \
+            -keyalg RSA -keysize 2048 -validity 2 -dname "CN=Ragnar-Rocket CI"
+          printf 'ci-debug-pass' > android-ci/password
+          python3 scripts/android.py \
+            --ndk "$ANDROID_HOME/ndk/28.2.13676358" \
+            --bt "$ANDROID_HOME/build-tools/35.0.0" \
+            --jar "$ANDROID_HOME/platforms/android-35/android.jar" \
+            --engines android-ci/engines \
+            --keystore android-ci/ci-debug.p12 \
+            --password android-ci/password
+
+      - name: Check the APK against the manifest and its engines
+        run: |
+          set -euo pipefail
+          code="$(sed -n 's/.*android:versionCode="\([0-9]*\)".*/\1/p' android/AndroidManifest.xml | head -1)"
+          name="$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' android/AndroidManifest.xml | head -1)"
+          echo "manifest wants versionCode=$code versionName=$name"
+          badging="$("$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging dist/ragnar-rocket-android.apk)"
+          echo "$badging" | head -1
+          echo "$badging" | grep -q "versionCode='$code' versionName='$name'"
+          for abi in arm64-v8a x86_64; do
+            for lib in rocket xray dnstt slipstream; do
+              unzip -l dist/ragnar-rocket-android.apk | grep -q "lib/$abi/lib$lib.so"
+            done
+          done
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs dist/ragnar-rocket-android.apk | head -5
