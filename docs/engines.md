@@ -13,10 +13,15 @@ The DNSTT client is not the unmodified upstream binary. It carries the Ragnar Tu
 client patch (CC0 source, see `scripts/dnstt_patch.py`): 1024-packet turbotunnel
 queues, the panel Turbo server's KCP no-delay settings (`SetNoDelay(1, 10, 2, 1)`,
 immediate ACKs and writes), an adaptive KCP window from 64 to 512 packets driven by
-the connection's smoothed RTT, 2 MB smux streams in an 8 MB session and 64 DoH
-senders. The stock client's 64-packet window capped every SlowDNS lane at 64 packets
-in flight per round trip against the server's Turbo window (2048 default,
-8000 on the live VPS, configurable with -kcp-window).
+the connection's smoothed RTT (starts at 128, doubles its step while the path is
+clean, and halves in one step when the SRTT more than doubles its baseline),
+2 MB smux streams in an 8 MB session and 64 DoH senders. `-udp` and `-doh` accept a
+comma-separated list (or both flags together): a single resolver keeps the stock
+single-socket path, while two or more resolvers are striped inside one client with
+a per-resolver in-flight cap and exponential backoff, so one session uses every
+configured resolver. The stock client's 64-packet window capped every SlowDNS lane
+at 64 packets in flight per round trip against the server's Turbo window (2048
+default, 8000 on the live VPS, configurable with -kcp-window).
 
 The pinned Windows sing-box already embeds the Wintun x64 library and its driver (see the [Wintun distribution and license](https://www.wintun.net/builds/wintun-0.14.1.zip)). The bundle includes LICENSE-Wintun.txt; no separate DLL download is needed at runtime.
 

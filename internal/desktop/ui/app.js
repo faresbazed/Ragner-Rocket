@@ -540,17 +540,28 @@ function renderSummary() {
   $('dnsFields').hidden = draft.dnsTunnel === 'none';
   $('keyRow').hidden = !slowdns;
   $('certRow').hidden = !slipstream;
-  $('slowdnsHint').hidden = !(slowdns && family === 'xray');
-  const resolverCount = String($('resolver').value || '').split(',').map((s) => s.trim()).filter(Boolean).length;
+  const slowdnsXray = slowdns && family === 'xray';
+  $('slowdnsHint').hidden = !slowdnsXray;
+  $('slowdnsHint').textContent = slowdnsXray
+    ? draft.tls === 'none'
+      ? "Direct Xray over SlowDNS: connects through the DNS tunnel to the server's Xray/HAProxy entry; no SSH username or password is needed. SlowDNS already encrypts the tunnel, so plain WebSocket on port 80 (TLS off) is the fastest choice."
+      : 'SlowDNS already encrypts the tunnel: TLS inside it adds a second TLS handshake and encryption layer. It still works, but plain WebSocket on port 80 (TLS off) is faster.'
+    : "Direct Xray over SlowDNS: connects through the DNS tunnel to the server's Xray/HAProxy entry; no SSH username or password is needed.";
+  // Muxing collapses the sessions into one connection; SlowDNS needs every
+  // session to stay its own DNS tunnel.
+  $('mux').disabled = slowdnsXray;
+  if (slowdnsXray) $('mux').checked = false;
+  $('muxHint').hidden = !slowdnsXray;
+  const resolverCount = String($('resolver').value || '').split(/[,\n\r]+/).map((s) => s.trim()).filter(Boolean).length;
   $('resolverHint').textContent = slowdns
     ? resolverCount <= 1
-      ? 'SlowDNS also accepts HTTPS resolver URLs. One resolver carries every session: add more resolvers (comma-separated) to run more lanes in parallel.'
-      : 'Separate resolvers with commas; sessions rotate across them in order. SlowDNS also accepts HTTPS resolver URLs.'
-    : 'Separate resolvers with commas to rotate them across sessions.';
+      ? 'SlowDNS also accepts HTTPS resolver URLs. One resolver carries every session: add more resolvers (comma- or newline-separated) to run more lanes in parallel.'
+      : 'SlowDNS stripes queries across your resolvers inside each session; sessions share them. SlowDNS also accepts HTTPS resolver URLs.'
+    : 'Separate resolvers with commas or new lines to rotate them across sessions.';
   $('sessionsHint').textContent = slowdns
     ? resolverCount <= 1
       ? 'SlowDNS on one resolver: 2–4 sessions is usually fastest; each extra session shares the same resolver queue.'
-      : 'SlowDNS rotates sessions across your resolvers. About one session per resolver is usually fastest; extra sessions share each resolver queue.'
+      : 'SlowDNS stripes queries across your resolvers. Extra sessions share each resolver queue.'
     : 'One session carries the first connection; more join as parallel streams need them, up to this limit.';
   updateHints();
 }
@@ -886,7 +897,7 @@ function buildProfile() {
     p.http2 = $('http2').checked;
     p.fragment = draft.fragment;
     p.tfo = $('tfo').checked;
-    p.mux = $('mux').checked;
+    p.mux = draft.dnsTunnel !== 'slowdns' && $('mux').checked;
     p.udpRelay = draft.udpRelay;
     if (draft.dnsTunnel !== 'none') {
       p.ns = $('ns').value.trim();
@@ -935,6 +946,7 @@ function profileFromFields(fields) {
   }
   if (!p.udpRelay) p.udpRelay = 'on';
   if (!p.fragment) p.fragment = 'off';
+  if (p.mode === 'slowdns-xray') p.mux = false;
   return p;
 }
 
@@ -1001,6 +1013,9 @@ async function openProfileObject(p) {
       return;
     }
   }
+  // Saved SlowDNS-Xray profiles may still carry mux:true from older builds;
+  // the engine ignores it and the editor shows it off.
+  if (profile.mode === 'slowdns-xray') profile = { ...profile, mux: false };
   resetEditor();
   draftFromProfile(profile, true);
   fillInputs(profile);
@@ -1125,7 +1140,7 @@ function describe(p) {
     if (mode === 'slipstream-xray') parts.push('Slipstream');
     parts.push(protocolLabels[protocol] || 'Xray');
     if (network && network !== 'tcp') parts.push(networkLabels[network] || network.toUpperCase());
-    if (p.mux) parts.push('MUX');
+    if (p.mux && mode !== 'slowdns-xray') parts.push('MUX');
     if (security === 'tls') parts.push('TLS');
     if (security === 'reality') parts.push('REALITY');
     const nativeUDP = ['vless', 'vmess', 'trojan', 'anytls'].includes(protocol);

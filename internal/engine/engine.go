@@ -298,9 +298,16 @@ func prepare(p Profile) (plan, error) {
 		// One connection with multiplexed streams costs far less than one
 		// process and one handshake per session, and parallel downloads still
 		// get their concurrency.
-		if p.Mux && q.Sessions > 1 {
+		// SlowDNS is the exception: each session is its own DNS tunnel, so
+		// muxing them would collapse the pool to one lane. Force Mux off so
+		// a saved profile with mux:true does not lose its sessions.
+		if p.Mux && q.Sessions > 1 && !q.dns {
 			peer.mux = q.Sessions
 			q.Sessions = 1
+		}
+		if q.dns {
+			peer.mux = 0
+			q.Mux = false
 		}
 		if peer.protocol == "anytls" {
 			return q, errors.New("AnyTLS is served by sing-box, which this build does not include; use one of the VLESS, VMess, Trojan or Shadowsocks links instead")
@@ -384,10 +391,45 @@ func Start(ctx context.Context, p Profile) (*Run, error) {
 // dials its local listener instead of the link's server address. With
 // SSH or Slipstream the dialer itself resolves the link's address.
 func relayUpstream(q plan, endpoint, target string) string {
-	if q.dns && !q.ssh {
+	if directDNSRelay(q) {
 		return endpoint
 	}
 	return target
+}
+
+// directDNSRelay reports whether Xray can dial the lane's DNS tunnel
+// endpoint directly. SlowDNS without SSH is a fixed forwarder (dnstt-client
+// carries every stream to the server's SlowDNS target), so the loopback
+// Forward relay would only add a hop and a pair of goroutines per stream.
+func directDNSRelay(q plan) bool { return q.dns && !q.ssh }
+
+// resolverArgs builds the resolver flags for dnstt-client. One resolver uses
+// the plain single-resolver path with no extra framing; two or more resolvers
+// are pooled inside one client, which stripes DNS queries across them (UDP
+// and DoH entries each listed under their own flag).
+func resolverArgs(q plan) []string {
+	var udp, doh []string
+	for _, r := range q.resolvers {
+		if r.flag == "-doh" {
+			doh = append(doh, r.address)
+		} else {
+			udp = append(udp, r.address)
+		}
+	}
+	if len(udp) == 1 && len(doh) == 0 {
+		return []string{"-udp", udp[0]}
+	}
+	if len(doh) == 1 && len(udp) == 0 {
+		return []string{"-doh", doh[0]}
+	}
+	var args []string
+	if len(udp) > 0 {
+		args = append(args, "-udp", strings.Join(udp, ","))
+	}
+	if len(doh) > 0 {
+		args = append(args, "-doh", strings.Join(doh, ","))
+	}
+	return args
 }
 
 func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string) (aggregate.Dial, error) {
@@ -397,7 +439,7 @@ func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string)
 	if q.dns || q.slip {
 		if q.dns {
 			endpoint, err = r.launch(ctx, "dnstt-client", func(port int) ([]string, []byte) {
-				return []string{q.resolverFlag, q.Resolver, "-pubkey", q.Pubkey, q.NS, local(port)}, nil
+				return append(resolverArgs(q), "-pubkey", q.Pubkey, q.NS, local(port)), nil
 			}, false)
 		} else {
 			// Slipstream exposes a local SOCKS endpoint. For SSH, use it to
@@ -438,14 +480,19 @@ func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string)
 		target := net.JoinHostPort(q.peer.host, strconv.Itoa(q.peer.port))
 		var e error
 		relay := target
-		upstream := relayUpstream(q, endpoint, target)
 		nativeUDP := q.peer.udp || q.allowsUDP() && (q.peer.protocol == "socks" || q.peer.protocol == "shadowsocks")
-		if !nativeUDP {
+		switch {
+		case directDNSRelay(q):
+			// SlowDNS without SSH is a fixed forwarder: point Xray straight
+			// at this lane's dnstt-client listener instead of adding a
+			// loopback relay hop in front of it.
+			relay = endpoint
+		case !nativeUDP:
 			ln, err := listen(0)
 			if err != nil {
 				return nil, errors.New("cannot reserve an Xray relay port")
 			}
-			r.watch(func() { aggregate.Forward(r.ctx, ln, dial, upstream) })
+			r.watch(func() { aggregate.Forward(r.ctx, ln, dial, relayUpstream(q, endpoint, target)) })
 			relay = local(ln.Addr().(*net.TCPAddr).Port)
 		}
 		// Xray would reject a certificate the profile cannot accept only after

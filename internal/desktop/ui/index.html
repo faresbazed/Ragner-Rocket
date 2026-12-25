@@ -178,6 +178,10 @@
                   <label for="mux">Muxing</label>
                   <label class="switch"><input type="checkbox" id="mux" checked /><span></span></label>
                 </div>
+                <p class="hint" id="muxHint" hidden>
+                  Muxing is off for SlowDNS: every session is its own DNS tunnel, and muxing would collapse them
+                  into one connection.
+                </p>
                 <div class="row switchRow">
                   <label for="tfo">TCP Fast Open</label>
                   <label class="switch"><input type="checkbox" id="tfo" /><span></span></label>
@@ -269,12 +273,13 @@
                     <textarea id="cert" rows="3" spellcheck="false" placeholder="PEM or base64 DER certificate"></textarea>
                   </div>
                   <p class="hint" id="resolverHint">
-                    Separate resolvers with commas to rotate them across sessions. SlowDNS also accepts HTTPS
-                    resolver URLs.
+                    Separate resolvers with commas or new lines. SlowDNS also accepts HTTPS resolver URLs; with
+                    two or more resolvers every session stripes its queries across all of them.
                   </p>
                   <p class="hint" id="slowdnsHint" hidden>
                     Direct Xray over SlowDNS: connects through the DNS tunnel to the server's Xray/HAProxy
-                    entry; no SSH username or password is needed.
+                    entry; no SSH username or password is needed. SlowDNS already encrypts the tunnel, so
+                    plain WebSocket on port 80 (TLS off) avoids a second TLS layer and is the fastest choice.
                   </p>
                 </div>
               </div>

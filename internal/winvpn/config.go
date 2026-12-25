@@ -50,6 +50,12 @@ func hostname(endpoint string) string {
 
 type object = map[string]any
 
+// splitResolvers accepts the comma- or newline-separated resolver list the
+// profile field allows.
+func splitResolvers(list string) []string {
+	return strings.FieldsFunc(list, func(r rune) bool { return r == ',' || r == '\n' || r == '\r' })
+}
+
 func settings(executable, dir string, socksPort int, mode, resolver string, allowUDP bool, upstream ...string) ([]byte, error) {
 	if socksPort < 1 || socksPort > 65535 {
 		return nil, errors.New("invalid internal bridge port")
@@ -62,11 +68,11 @@ func settings(executable, dir string, socksPort int, mode, resolver string, allo
 	// inner proxy and Xray names. Only the resolver is a local dependency.
 	if strings.HasPrefix(mode, "slowdns") {
 		programs = append(programs, filepath.Join(dir, "dnstt-client.exe"))
-		upstream = strings.Split(resolver, ",")
+		upstream = splitResolvers(resolver)
 	}
 	if strings.HasPrefix(mode, "slipstream") {
 		programs = append(programs, filepath.Join(dir, "slipstream-client.exe"))
-		upstream = strings.Split(resolver, ",")
+		upstream = splitResolvers(resolver)
 	}
 	// Windows image names can differ in case from the launch path. Anchor and
 	// quote every component so an unrelated copy of an engine stays in the VPN.

@@ -73,9 +73,9 @@ func TestHedgedDialSkipsStalledLane(t *testing.T) {
 		return a, nil
 	}}
 	start := time.Now()
-	conn := dialLanes(context.Background(), []Lane{stalled, good}, "example.invalid:443")
-	if conn == nil || used != 1 || time.Since(start) > time.Second {
-		t.Fatalf("hedged dial failed: conn=%v used=%d elapsed=%v", conn, used, time.Since(start))
+	conn, lane := dialLanes(context.Background(), []Lane{stalled, good}, "example.invalid:443")
+	if conn == nil || lane != 1 || used != 1 || time.Since(start) > time.Second {
+		t.Fatalf("hedged dial failed: conn=%v lane=%d used=%d elapsed=%v", conn, lane, used, time.Since(start))
 	}
 	time.Sleep(20 * time.Millisecond)
 	if failed != 0 {
@@ -86,7 +86,7 @@ func TestHedgedDialSkipsStalledLane(t *testing.T) {
 func TestDialReportsFailedLane(t *testing.T) {
 	var failed int
 	broken := Lane{Dial: func(context.Context, string) (net.Conn, error) { return nil, errors.New("down") }, Failed: func() { failed++ }}
-	if conn := dialLanes(context.Background(), []Lane{broken}, "example.invalid:443"); conn != nil {
+	if conn, lane := dialLanes(context.Background(), []Lane{broken}, "example.invalid:443"); conn != nil || lane != -1 {
 		t.Fatal("unexpected connection")
 	}
 	if failed != 1 {

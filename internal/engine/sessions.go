@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,6 +39,11 @@ type Run struct {
 	port     int
 	woken    atomic.Int32
 	autoPing atomic.Bool
+	// demand counts streams that asked for a lane and have not started
+	// dialling yet; ensureWidth scales the pool from active + dialing +
+	// demand so concurrent streams spread over online and waking lanes.
+	demand    atomic.Int64
+	congested atomic.Bool
 }
 
 // Port is the internal loopback SOCKS5 bridge port the VPN adapter forwards
@@ -50,6 +56,26 @@ type laneRun struct {
 	udpEndpoint  string
 	stderr       *ring
 	hostKey      atomic.Value
+	// Latest KCP queue signal from the patched dnstt-client
+	// ("kcp window N (srtt Xms, baseline Yms)").
+	srttMs, baseMs, srttAt atomic.Int64
+}
+
+// observeKCP records the KCP smoothed RTT and its baseline from the patched
+// dnstt-client's window log line, so the session pool can tell when the
+// resolver's queue is inflated.
+func (r *laneRun) observeKCP(line string) {
+	i := strings.Index(line, "kcp window ")
+	if i < 0 {
+		return
+	}
+	var window, srtt, base int
+	if n, err := fmt.Sscanf(line[i:], "kcp window %d (srtt %dms, baseline %dms)", &window, &srtt, &base); err != nil || n != 3 {
+		return
+	}
+	r.srttMs.Store(int64(srtt))
+	r.baseMs.Store(int64(base))
+	r.srttAt.Store(time.Now().UnixNano())
 }
 
 // seenHostKey is the SSH key this lane was given, when the profile did not pin
@@ -86,12 +112,23 @@ type session struct {
 	start            chan struct{}
 	woken            atomic.Bool
 	up, down, active atomic.Int64
-	hostKey          atomic.Value
-	rateMu           sync.Mutex
-	rateBps          int64
-	rateAt           time.Time
-	rateBytes        int64
-	failUntil        atomic.Int64
+	// dialing counts stream dials currently assigned to this lane, so a lane
+	// that is still connecting still counts as loaded when the next stream is
+	// placed.
+	dialing atomic.Int64
+	// priority counts DNS lookup streams active on the lane; bulk streams
+	// steer away from a lane that is serving them.
+	priority atomic.Int64
+	// rttMs is the last successful probe's round trip, a fallback baseline
+	// when auto-ping has never measured the lane.
+	rttMs     atomic.Int64
+	lane      atomic.Pointer[laneRun]
+	hostKey   atomic.Value
+	rateMu    sync.Mutex
+	rateBps   int64
+	rateAt    time.Time
+	rateBytes int64
+	failUntil atomic.Int64
 }
 
 // wake lets a standby session begin its first connection attempt.
@@ -154,11 +191,20 @@ func (s *session) busy(now time.Time) bool {
 // negative when the probe failed).
 func (s *session) latency() int64 {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.pingMs == nil {
-		return 0
+	pm := s.pingMs
+	s.mu.Unlock()
+	if pm != nil {
+		return *pm
 	}
-	return *s.pingMs
+	// Without an auto-ping measurement, the KCP smoothed RTT of a SlowDNS
+	// lane or the last health probe is still a usable baseline for ranking,
+	// the dial hedge and the stall watchdog.
+	if l := s.lane.Load(); l != nil {
+		if v := l.srttMs.Load(); v > 0 {
+			return v
+		}
+	}
+	return s.rttMs.Load()
 }
 
 // stall is the scheduler's extra penalty for a lane that recently failed a
@@ -233,46 +279,108 @@ func (r *Run) Stats() Stats {
 // fast tunnel clients do: one session carries the first stream and more join
 // as parallel streams arrive, up to the configured count.
 func (r *Run) liveLanes() []aggregate.Lane {
+	r.demand.Add(1)
 	r.ensureWidth()
 	now := time.Now()
 	live := make([]aggregate.Lane, 0, len(r.lanes))
+	var release sync.Once
+	done := func() { release.Do(func() { r.demand.Add(-1) }) }
 	for _, s := range r.lanes {
 		s.mu.Lock()
-		if s.current != nil {
-			live = append(live, aggregate.Lane{
-				Dial:    s.current,
-				Load:    func() int { return int(s.active.Load()) },
-				Rate:    func() int64 { return s.sampleRate(time.Now()) },
-				Latency: s.latency,
-				Stall:   s.stall,
-				Failed:  s.noteFailure,
-			})
-			s.sampleRate(now)
-		}
+		cur := s.current
+		st := s.state
 		s.mu.Unlock()
+		online := cur != nil
+		// A woken session that is still connecting is a valid candidate: its
+		// dial waits for it to come online, so concurrent streams spread over
+		// waking lanes instead of piling onto the first online one.
+		waking := !online && s.woken.Load() && st != "reconnecting" && st != "stopped"
+		if !online && !waking {
+			continue
+		}
+		sess := s
+		dial := cur
+		if !online {
+			dial = sess.awaitOnline
+		}
+		live = append(live, aggregate.Lane{
+			Dial: func(ctx context.Context, addr string) (net.Conn, error) {
+				done()
+				sess.dialing.Add(1)
+				defer sess.dialing.Add(-1)
+				return dial(ctx, addr)
+			},
+			Load:     func() int { return int(sess.active.Load() + sess.dialing.Load()) },
+			Rate:     func() int64 { return sess.sampleRate(time.Now()) },
+			Latency:  sess.latency,
+			Stall:    sess.stall,
+			Failed:   sess.noteFailure,
+			Priority: func() int { return int(sess.priority.Load()) },
+		})
+		sess.sampleRate(now)
+	}
+	if len(live) == 0 {
+		done()
 	}
 	return live
 }
 
-// ensureWidth wakes standby sessions until there is at least one per active
-// stream (or, while nothing is online, at least one more candidate).
+// awaitOnline is the dialer of a waking session: it waits until the session
+// publishes its connection, then dials through it. It fails fast if the
+// session went back to reconnecting instead.
+func (s *session) awaitOnline(ctx context.Context, addr string) (net.Conn, error) {
+	t := time.NewTicker(20 * time.Millisecond)
+	defer t.Stop()
+	for {
+		s.mu.Lock()
+		cur, st := s.current, s.state
+		s.mu.Unlock()
+		if cur != nil {
+			return cur(ctx, addr)
+		}
+		if st == "reconnecting" || st == "stopped" {
+			return nil, errors.New("session is not online")
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
+// ensureWidth wakes standby sessions until there is one per stream that is
+// active or being dialled (or, while nothing is online, at least one more
+// candidate). Counting dials in progress and pending assignments is what
+// spreads parallel streams over several lanes: an already-connected lane
+// count alone misses streams that are all still connecting.
 func (r *Run) ensureWidth() {
 	if len(r.lanes) < 2 {
 		return
 	}
-	active, online, woken := 0, 0, int(r.woken.Load())
+	busy, online, woken := 0, 0, 0
 	for _, s := range r.lanes {
-		active += int(s.active.Load())
+		busy += int(s.active.Load()) + int(s.dialing.Load())
 		s.mu.Lock()
-		st := s.state
+		cur, st := s.current, s.state
 		s.mu.Unlock()
-		if st == "online" {
+		if cur != nil || st == "online" {
 			online++
 		}
+		if s.woken.Load() {
+			woken++
+		}
 	}
-	want := active + 1
-	if online == 0 {
+	want := busy + int(r.demand.Load())
+	// While the resolver queue is inflated, do not wake extra lanes.
+	if r.congested.Load() && online > 0 && want > online {
+		want = online
+	}
+	if online == 0 && want < woken+1 {
 		want = woken + 1
+	}
+	if want < 1 {
+		want = 1
 	}
 	if want > len(r.lanes) {
 		want = len(r.lanes)
@@ -358,11 +466,16 @@ func (r *Run) SetAutoPing(on bool) {
 	}
 }
 
-// A slot gets its own copy of the plan. Resolver assignments are stable
-// across restarts, including the transport flag for mixed UDP/DoH lists.
+// A slot gets its own copy of the plan. With a single SlowDNS resolver (or
+// Slipstream) sessions rotate across the resolver list; with two or more
+// SlowDNS resolvers every session pools all of them inside its dnstt-client.
 func (q plan) forSession(index int) (plan, string) {
 	if len(q.resolvers) == 0 {
 		return q, ""
+	}
+	if q.dns && len(q.resolvers) > 1 {
+		q.Resolver, q.resolverFlag = q.resolvers[0].address, q.resolvers[0].flag
+		return q, fmt.Sprintf("%s +%d", q.resolvers[0].display(), len(q.resolvers)-1)
 	}
 	v := q.resolvers[index%len(q.resolvers)]
 	q.Resolver, q.resolverFlag = v.address, v.flag
@@ -371,6 +484,7 @@ func (q plan) forSession(index int) (plan, string) {
 
 func (r *Run) startSessions(q plan, certPath string) error {
 	r.autoPing.Store(q.AutoPing)
+	r.wg.Go(r.watchCongestion)
 	first := make(chan error, q.Sessions)
 	ready := make(chan struct{})
 	signalReady := sync.OnceFunc(func() { close(ready) })
@@ -416,6 +530,7 @@ func (s *session) publish(state string, dial aggregate.Dial, lane *laneRun) {
 	defer s.mu.Unlock()
 	s.state, s.current, s.pingMs = state, dial, nil
 	s.udp = nil
+	s.lane.Store(lane)
 	if lane != nil {
 		if key := lane.seenHostKey(); key != "" {
 			s.hostKey.Store(key)
@@ -505,9 +620,17 @@ func (s *session) monitor(r *Run, lane *laneRun) {
 				failures = 0
 				continue
 			}
+			// While the resolver queue is inflated, an idle lane's periodic
+			// keepalive is dropped instead of adding load to the queue.
+			if r.congested.Load() && s.active.Load() == 0 {
+				continue
+			}
 			measure = false
 		case <-auto.C:
 			if !r.autoPing.Load() || s.busy(time.Now()) {
+				continue
+			}
+			if r.congested.Load() && s.active.Load() == 0 {
 				continue
 			}
 		case <-s.manual:
@@ -529,6 +652,9 @@ func (s *session) monitor(r *Run, lane *laneRun) {
 			// lane as alive instead of tearing down a working connection.
 			err = nil
 			ms = 1
+		}
+		if err == nil && ms > 0 {
+			s.rttMs.Store(ms)
 		}
 		if measure {
 			s.mu.Lock()
@@ -573,7 +699,11 @@ func (s *session) track(lifetime context.Context, dial aggregate.Dial) aggregate
 			return nil, err
 		}
 		s.active.Add(1)
-		return &sessionConn{Conn: conn, s: s, lifetime: lifetime}, nil
+		priority := aggregate.PriorityOf(ctx)
+		if priority {
+			s.priority.Add(1)
+		}
+		return &sessionConn{Conn: conn, s: s, lifetime: lifetime, priority: priority}, nil
 	}
 }
 
@@ -581,6 +711,7 @@ type sessionConn struct {
 	net.Conn
 	s        *session
 	lifetime context.Context
+	priority bool
 	once     sync.Once
 }
 
@@ -602,6 +733,12 @@ func (c *sessionConn) CloseWrite() error {
 	return c.Close()
 }
 func (c *sessionConn) Close() (err error) {
-	c.once.Do(func() { c.s.active.Add(-1); err = c.Conn.Close() })
+	c.once.Do(func() {
+		c.s.active.Add(-1)
+		if c.priority {
+			c.s.priority.Add(-1)
+		}
+		err = c.Conn.Close()
+	})
 	return err
 }

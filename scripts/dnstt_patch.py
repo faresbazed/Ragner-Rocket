@@ -3,11 +3,11 @@
 
 The Ragnar-Panel SlowDNS server runs a patched "Turbo" dnstt-server: large
 KCP window (2048 default, -kcp-window 8000 on the live VPS), aggressive
-no-delay, immediate ACKs and large smux buffers. The stock dnstt-client built from the same upstream
-release still advertises a KCP window of 64 packets and 128-packet queues,
-so every SlowDNS lane is capped at 64 packets in flight per round trip. On
-a 150 ms resolver that is roughly 40-80 KB/s per lane no matter how fast
-the server is.
+no-delay, immediate ACKs and large smux buffers. The stock dnstt-client built
+from the same upstream release still advertises a KCP window of 64 packets
+and 128-packet queues, so every SlowDNS lane is capped at 64 packets in flight
+per round trip. On a 150 ms resolver that is roughly 40-80 KB/s per lane no
+matter how fast the server is.
 
 This patch brings the client in line with the server it talks to:
 
@@ -15,13 +15,20 @@ This patch brings the client in line with the server it talks to:
     larger in-flight window).
   * KCP SetNoDelay(1, 10, 2, 1), SetACKNoDelay(true), SetWriteDelay(false),
     matching the panel's Turbo server.
-  * Adaptive KCP window: starts at 64 packets, grows to 512 while the
+  * Adaptive KCP window: starts at 128 packets, grows to 512 while the
     connection's smoothed RTT stays near its baseline, and backs off to 64
-    when RTT inflation shows queueing on the resolver. Flags:
+    when RTT inflation shows queueing on the resolver. A smoothed RTT more
+    than twice its baseline halves the window in one step. Flags:
       -kcp-window N      largest window (default 512; 0 keeps the stock 64)
       -kcp-min-window N  smallest window (default 64)
   * smux per-stream buffer 1 MB -> 2 MB and session receive buffer -> 8 MB
     so concurrent SSH channels do not head-of-line block each other.
+  * Multi-resolver query pool: -udp and/or -doh accept a comma-separated
+    list (and both may be given together). A single resolver keeps the
+    stock single-socket path with zero overhead; two or more resolvers are
+    striped across inside this one client: queries rotate over the
+    resolvers with a per-resolver in-flight cap, a resolver that errors
+    backs off exponentially, and answers from any resolver are accepted.
   * DoH transport: 32 -> 64 concurrent senders for the larger window.
 
 The patch fails loudly if any anchor in the upstream source is missing.
@@ -36,10 +43,22 @@ UPSTREAM = 'dnstt v1.20260501.0 (net2share/dnstt)'
 
 
 def _sub_once(text, pattern, repl, label, flags=0):
-    updated, count = re.subn(pattern, repl, text, count=1, flags=flags)
+    """Replace the single occurrence of pattern. A string repl is inserted
+    literally (no backslash or group expansion); a callable receives the match."""
+    fn = repl if callable(repl) else (lambda _m: repl)
+    updated, count = re.subn(pattern, fn, text, count=1, flags=flags)
     if count != 1:
         raise ValueError(f'dnstt patch anchor missing: {label}')
     return updated
+
+
+def patch_imports(text):
+    return _sub_once(
+        text,
+        r'\t"sync"\n\t"time"\n',
+        '\t"sync"\n\t"sync/atomic"\n\t"time"\n',
+        'sync/atomic import',
+    )
 
 
 def patch_consts(text):
@@ -49,6 +68,283 @@ def patch_consts(text):
         'const QueueSize = 1024 // Ragnar Turbo client: queues for the adaptive KCP window',
         'turbotunnel QueueSize',
     )
+
+
+RESOLVER_OPTIONS = '''\t// Ragnar Turbo client: one resolver keeps the upstream single path with
+\t// no extra framing; a comma-separated list of -udp or -doh resolvers (or
+\t// both flags together) is pooled and queries stripe across all of them.
+\tremoteAddr, pconn, err := openResolvers(udpAddr, dohURL, dotAddr, utlsClientHelloID)
+\tif err != nil {
+\t\tfmt.Fprintln(os.Stderr, err)
+\t\tos.Exit(1)
+\t}
+
+\tpconn = NewDNSPacketConn(pconn, remoteAddr, domain)'''
+
+POOL_CODE = r'''
+// Ragnar Turbo client: multi-resolver query pool.
+//
+// openResolvers builds the DNS transport for -udp / -doh / -dot. A single
+// resolver is the stock path: one UDP socket or one HTTPPacketConn with no
+// extra layer. Two or more resolvers are striped by poolPacketConn, which
+// rotates queries over the resolvers, caps in-flight queries per resolver,
+// backs off a resolver that errors, and accepts answers from any of them
+// (all answers are reported from DummyAddr, like DoH mode).
+
+type poolResolver struct {
+	conn     net.PacketConn
+	addr     net.Addr // destination passed to WriteTo (DummyAddr for DoH)
+	name     string
+	inflight atomic.Int64
+	fails    atomic.Int32
+	until    atomic.Int64 // unix nanos until which this resolver is backed off
+}
+
+const (
+	poolMaxInflight = 128
+	poolMaxBackoff  = 10 * time.Second
+)
+
+// openResolvers turns the resolver flags into a packet transport. With one
+// resolver it behaves exactly like the upstream -udp/-doh/-dot handlers.
+func openResolvers(udpList, dohList, dotAddr string, utlsID *utls.ClientHelloID) (net.Addr, net.PacketConn, error) {
+	split := func(s string) []string {
+		var out []string
+		for _, part := range strings.Split(s, ",") {
+			if part = strings.TrimSpace(part); part != "" {
+				out = append(out, part)
+			}
+		}
+		return out
+	}
+	udp := split(udpList)
+	doh := split(dohList)
+	if dotAddr != "" && (len(udp) > 0 || len(doh) > 0) {
+		return nil, nil, fmt.Errorf("only one of -doh, -dot, and -udp may be given")
+	}
+	if dotAddr == "" && len(udp) == 0 && len(doh) == 0 {
+		return nil, nil, fmt.Errorf("one of -doh, -dot, or -udp is required")
+	}
+	dohTransport := func() http.RoundTripper {
+		if utlsID == nil {
+			transport := http.DefaultTransport.(*http.Transport).Clone()
+			// Disable DefaultTransport's default Proxy =
+			// ProxyFromEnvironment setting, for conformity with
+			// utlsRoundTripper and with DoT mode, which do not take a
+			// proxy from the environment.
+			transport.Proxy = nil
+			return transport
+		}
+		return NewUTLSRoundTripper(nil, utlsID)
+	}
+	if dotAddr != "" {
+		var dialTLSContext func(ctx context.Context, network, addr string) (net.Conn, error)
+		if utlsID == nil {
+			dialTLSContext = (&tls.Dialer{}).DialContext
+		} else {
+			dialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return utlsDialContext(ctx, network, addr, nil, utlsID)
+			}
+		}
+		conn, err := NewTLSPacketConn(dotAddr, dialTLSContext)
+		return turbotunnel.DummyAddr{}, conn, err
+	}
+	// One resolver: the stock single path.
+	if len(udp)+len(doh) == 1 {
+		if len(udp) == 1 {
+			addr, err := net.ResolveUDPAddr("udp", udp[0])
+			if err != nil {
+				return nil, nil, err
+			}
+			conn, err := net.ListenUDP("udp", nil)
+			return addr, conn, err
+		}
+		conn, err := NewHTTPPacketConn(dohTransport(), doh[0], 64)
+		return turbotunnel.DummyAddr{}, conn, err
+	}
+	var resolvers []*poolResolver
+	closeAll := func() {
+		for _, r := range resolvers {
+			r.conn.Close()
+		}
+	}
+	for _, s := range udp {
+		addr, err := net.ResolveUDPAddr("udp", s)
+		if err != nil {
+			closeAll()
+			return nil, nil, err
+		}
+		conn, err := net.ListenUDP("udp", nil)
+		if err != nil {
+			closeAll()
+			return nil, nil, err
+		}
+		resolvers = append(resolvers, &poolResolver{conn: conn, addr: addr, name: s})
+	}
+	for _, s := range doh {
+		conn, err := NewHTTPPacketConn(dohTransport(), s, 32)
+		if err != nil {
+			closeAll()
+			return nil, nil, err
+		}
+		resolvers = append(resolvers, &poolResolver{conn: conn, addr: turbotunnel.DummyAddr{}, name: s})
+	}
+	log.Printf("resolver pool: %d resolvers", len(resolvers))
+	return turbotunnel.DummyAddr{}, newPoolPacketConn(resolvers), nil
+}
+
+type poolPacketConn struct {
+	resolvers []*poolResolver
+	next      atomic.Uint64
+	incoming  chan []byte
+	closed    chan struct{}
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+}
+
+func newPoolPacketConn(resolvers []*poolResolver) *poolPacketConn {
+	p := &poolPacketConn{resolvers: resolvers, incoming: make(chan []byte, 256), closed: make(chan struct{})}
+	for _, r := range resolvers {
+		r := r
+		go func() {
+			defer p.wg.Done()
+			buf := make([]byte, 4096)
+			for {
+				n, _, err := r.conn.ReadFrom(buf)
+				if err != nil {
+					select {
+					case <-p.closed:
+						return
+					default:
+					}
+					// Back this resolver off: 250 ms doubling up to 10 s.
+					fails := min(int(r.fails.Add(1)), 6)
+					backoff := time.Duration(250<<uint(fails-1)) * time.Millisecond
+					if backoff > poolMaxBackoff {
+						backoff = poolMaxBackoff
+					}
+					r.until.Store(time.Now().Add(backoff).UnixNano())
+					select {
+					case <-p.closed:
+						return
+					case <-time.After(backoff):
+					}
+					continue
+				}
+				r.fails.Store(0)
+				r.until.Store(0)
+				if r.inflight.Load() > 0 {
+					r.inflight.Add(-1)
+				}
+				pkt := append([]byte(nil), buf[:n]...)
+				select {
+				case p.incoming <- pkt:
+				case <-p.closed:
+					return
+				}
+			}
+		}()
+	}
+	return p
+}
+
+func (p *poolPacketConn) pick(now int64, capped bool) *poolResolver {
+	n := len(p.resolvers)
+	start := int(p.next.Add(1) - 1)
+	var best *poolResolver
+	var bestLoad int64
+	for i := 0; i < n; i++ {
+		r := p.resolvers[(start+i)%n]
+		if now < r.until.Load() {
+			continue
+		}
+		load := r.inflight.Load()
+		if !capped && load >= poolMaxInflight {
+			continue
+		}
+		if best == nil || load < bestLoad {
+			best, bestLoad = r, load
+		}
+	}
+	if best != nil {
+		return best
+	}
+	if !capped {
+		// Every resolver is backed off or over its cap: still send, using
+		// the least backed-off / least loaded one rather than dropping KCP.
+		return p.pick(now, true)
+	}
+	// All resolvers are unhealthy; prefer the one whose backoff ends soonest.
+	for i := 0; i < n; i++ {
+		r := p.resolvers[(start+i)%n]
+		if best == nil || r.until.Load() < best.until.Load() {
+			best = r
+		}
+	}
+	return best
+}
+
+func (p *poolPacketConn) WriteTo(b []byte, _ net.Addr) (int, error) {
+	now := time.Now().UnixNano()
+	var lastErr error
+	tried := make([]bool, len(p.resolvers))
+	for remaining := len(p.resolvers); remaining > 0; remaining-- {
+		r := p.pick(now, false)
+		idx := -1
+		for i, candidate := range p.resolvers {
+			if candidate == r {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 || tried[idx] {
+			break
+		}
+		tried[idx] = true
+		if _, err := r.conn.WriteTo(b, r.addr); err != nil {
+			lastErr = err
+			fails := min(int(r.fails.Add(1)), 6)
+			backoff := time.Duration(250<<uint(fails-1)) * time.Millisecond
+			if backoff > poolMaxBackoff {
+				backoff = poolMaxBackoff
+			}
+			r.until.Store(time.Now().Add(backoff).UnixNano())
+			continue
+		}
+		r.inflight.Add(1)
+		return len(b), nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no resolver available")
+	}
+	return 0, lastErr
+}
+
+func (p *poolPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	select {
+	case <-p.closed:
+		return 0, nil, net.ErrClosed
+	case pkt := <-p.incoming:
+		return copy(b, pkt), turbotunnel.DummyAddr{}, nil
+	}
+}
+
+func (p *poolPacketConn) Close() error {
+	p.closeOnce.Do(func() {
+		close(p.closed)
+		for _, r := range p.resolvers {
+			r.conn.Close()
+		}
+		p.wg.Wait()
+	})
+	return nil
+}
+
+func (p *poolPacketConn) LocalAddr() net.Addr              { return turbotunnel.DummyAddr{} }
+func (p *poolPacketConn) SetDeadline(time.Time) error      { return nil }
+func (p *poolPacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (p *poolPacketConn) SetWriteDeadline(time.Time) error { return nil }
+'''
 
 
 def patch_client_main(text):
@@ -63,13 +359,12 @@ def patch_client_main(text):
     text = _sub_once(
         text,
         r'(func run\(pubkey \[\]byte, domain dns\.Name, localAddr \*net\.TCPAddr, remoteAddr net\.Addr, pconn net\.PacketConn\) error \{\n)',
-        '// Adaptive KCP window bounds. The panel\'s Turbo dnstt-server negotiates\n'
+        lambda m: '// Adaptive KCP window bounds. The panel\'s Turbo dnstt-server negotiates\n'
         '// a window of 2048; the upstream client advertised 64 and queued 128.\n'
         'var (\n'
         '\tkcpWindowMin = 64\n'
         '\tkcpWindowMax = 512\n'
-        ')\n\n'
-        '\\1',
+        ')\n\n' + m.group(1),
         'KCP window variables',
     )
     text = _sub_once(
@@ -99,7 +394,12 @@ def patch_client_main(text):
         '\t\tminWindow = maxWindow\n'
         '\t}\n'
         '\tif maxWindow > minWindow {\n'
-        '\t\twindow = maxWindow / 2\n'
+        '\t\t// Start low: a rate-limited resolver answers slowly, and starting\n'
+        '\t\t// mid-window overfills its queue before the first RTT sample.\n'
+        '\t\twindow = 128\n'
+        '\t\tif window > maxWindow {\n'
+        '\t\t\twindow = maxWindow\n'
+        '\t\t}\n'
         '\t\tif window < minWindow {\n'
         '\t\t\twindow = minWindow\n'
         '\t\t}\n'
@@ -121,9 +421,13 @@ def patch_client_main(text):
     )
     text = _sub_once(
         text,
-        r'pconn, err := NewHTTPPacketConn\(rt, dohURL, 32\)',
-        'pconn, err := NewHTTPPacketConn(rt, dohURL, 64)',
-        'DoH senders',
+        r'\t// Iterate over the remote resolver address options and select one and\n'
+        r'\t// only one\.\n'
+        r'\tvar remoteAddr net\.Addr\n'
+        r'\tvar pconn net\.PacketConn\n'
+        r'\tfor _, opt := range \[\]struct \{[\s\S]*?\n\tpconn = NewDNSPacketConn\(pconn, remoteAddr, domain\)\n',
+        RESOLVER_OPTIONS + '\n',
+        'resolver option handling',
     )
     text = text.rstrip() + '''
 
@@ -131,6 +435,8 @@ def patch_client_main(text):
 // near its baseline and shrinks it when queueing delay builds up on the DNS
 // resolver. KCP runs with congestion control disabled (nc=1), so this window
 // is the only limit on how many DNS-carried packets a lane keeps in flight.
+// A smoothed RTT more than twice its baseline halves the window in one step,
+// so a rate-limited resolver is backed off before its queue runs away.
 func adaptWindow(conn *kcp.UDPSession, start, minWindow, maxWindow int, stop <-chan struct{}) {
 	const (
 		tick     = 100 * time.Millisecond
@@ -170,9 +476,15 @@ func adaptWindow(conn *kcp.UDPSession, start, minWindow, maxWindow int, stop <-c
 			high = 0
 		}
 		if congested && high >= 3 && window > minWindow && time.Since(lastChange) > 250*time.Millisecond {
-			next := window * 3 / 4
-			if next < window-32 {
-				next = window - 32
+			step := window / 4
+			if srtt > base*2 {
+				// A doubled smoothed RTT is a queue, not jitter: back off
+				// twice as fast in a single step.
+				step = window / 2
+			}
+			next := window - step
+			if next >= window {
+				next = window - 1
 			}
 			if next < minWindow {
 				next = minWindow
@@ -186,7 +498,9 @@ func adaptWindow(conn *kcp.UDPSession, start, minWindow, maxWindow int, stop <-c
 			}
 		}
 		if !congested && low >= 3 && window < maxWindow && time.Since(lastChange) > 150*time.Millisecond {
-			step := max(32, window/4)
+			// Grow fast while the path stays clean so a low starting
+			// window costs nothing on a fast resolver.
+			step := max(32, window/2)
 			next := window + step
 			if next > maxWindow {
 				next = maxWindow
@@ -201,7 +515,7 @@ func adaptWindow(conn *kcp.UDPSession, start, minWindow, maxWindow int, stop <-c
 		}
 	}
 }
-'''
+''' + POOL_CODE
     return text
 
 
@@ -211,7 +525,9 @@ def apply(root):
     consts = root / 'turbotunnel/consts.go'
     main = root / 'dnstt-client/main.go'
     consts.write_text(patch_consts(consts.read_text(encoding='utf-8')), encoding='utf-8')
-    main.write_text(patch_client_main(main.read_text(encoding='utf-8')), encoding='utf-8')
+    source = main.read_text(encoding='utf-8')
+    source = patch_imports(source)
+    main.write_text(patch_client_main(source), encoding='utf-8')
 
 
 if __name__ == '__main__':

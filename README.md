@@ -2,7 +2,7 @@
 
 Ragnar-Rocket routes every app on Android and Windows through a **VPN** built from **1–32 independent sessions** of direct Xray, SSH or DNS-tunnel transports. The app starts with no configurations: add one manually in the grouped editor or import a share link, backup or Xray JSON, then edit every transport, TLS and REALITY option in plain form fields. **Only compatible direct Xray and SOCKS5 paths can carry UDP. SSH, SlowDNS and Slipstream are TCP only, even with Xray.**
 
-The session pool, tabbed configuration list, popup grouped editor, direct Xray over SlowDNS, import/export and the Turbo SlowDNS client are in the 0.5.3 source and local builds. Previous downloads: [Android v0.3.0](https://github.com/faresbazed/Ragner-Rocket/releases/tag/v0.3.0) · [Windows preview v0.2.1](https://github.com/faresbazed/Ragner-Rocket/releases/tag/v0.2.1). Sign in with a GitHub account that can access this private repository. See [Android setup and build instructions](docs/android.md). Windows adapter routing and profile encryption still need verification on a Windows PC.
+The session pool, tabbed configuration list, popup grouped editor, direct Xray over SlowDNS, import/export and the Turbo SlowDNS client are in the 0.5.4 source and local builds. Previous downloads: [Android v0.3.0](https://github.com/faresbazed/Ragner-Rocket/releases/tag/v0.3.0) · [Windows preview v0.2.1](https://github.com/faresbazed/Ragner-Rocket/releases/tag/v0.2.1). Sign in with a GitHub account that can access this private repository. See [Android setup and build instructions](docs/android.md). Windows adapter routing and profile encryption still need verification on a Windows PC.
 
 ![Ragnar-Rocket connection dashboard](docs/dashboard.png)
 

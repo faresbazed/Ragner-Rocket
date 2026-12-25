@@ -27,6 +27,8 @@ func (r resolver) display() string {
 	return r.address
 }
 func parseResolvers(raw string, slow bool) ([]resolver, error) {
+	// Resolvers may be separated by commas or newlines.
+	raw = strings.NewReplacer("\r\n", ",", "\n", ",", "\r", ",").Replace(raw)
 	parts := strings.Split(raw, ",")
 	if len(parts) > 32 {
 		return nil, errors.New("enter up to 32 resolvers")

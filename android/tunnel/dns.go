@@ -14,7 +14,10 @@ import (
 	"github.com/faresbazed/Ragner-Rocket/internal/aggregate"
 )
 
-type resolver struct{ client *http.Client }
+type resolver struct {
+	client *http.Client
+	cache  *dnsCache
+}
 
 func newResolver(dial aggregate.Dial) *resolver {
 	// Use the IP for the SOCKS request; HTTPS still verifies the original name.
@@ -26,12 +29,19 @@ func newResolver(dial aggregate.Dial) *resolver {
 		TLSHandshakeTimeout: 8 * time.Second, ForceAttemptHTTP2: true, IdleConnTimeout: 45 * time.Second,
 		MaxConnsPerHost: 8, MaxIdleConnsPerHost: 4,
 	}
-	return &resolver{client: &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	return &resolver{client: &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, cache: newDNSCache()}
 }
 
 func (r *resolver) exchange(ctx context.Context, query []byte) []byte {
 	if len(query) < 12 || query[2]&0x80 != 0 {
 		return nil
+	}
+	// Repeated lookups are answered from the short-TTL cache instead of
+	// queueing another DoH request behind bulk traffic on the tunnel.
+	if r.cache != nil {
+		if answer := r.cache.lookup(query); answer != nil {
+			return answer
+		}
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", "https://cloudflare-dns.com/dns-query", bytes.NewReader(query))
 	if err != nil {
@@ -54,6 +64,9 @@ func (r *resolver) exchange(ctx context.Context, query []byte) []byte {
 	}
 	// DNS over HTTPS correlates by HTTP stream. Preserve the app's original ID.
 	copy(answer[:2], query[:2])
+	if r.cache != nil {
+		r.cache.store(query, answer)
+	}
 	return answer
 }
 

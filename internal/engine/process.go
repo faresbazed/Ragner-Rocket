@@ -46,6 +46,10 @@ func binary(name string) (string, error) {
 type ring struct {
 	mu  sync.Mutex
 	buf []byte
+	// onLine receives every complete line an engine writes (used for
+	// dnstt-client's KCP window telemetry).
+	onLine func(string)
+	part   []byte
 }
 
 func (r *ring) Write(p []byte) (int, error) {
@@ -55,7 +59,29 @@ func (r *ring) Write(p []byte) (int, error) {
 	if len(r.buf) > 8192 {
 		r.buf = r.buf[len(r.buf)-8192:]
 	}
+	if r.onLine != nil {
+		r.part = append(r.part, p...)
+		for {
+			i := bytes.IndexByte(r.part, '\n')
+			if i < 0 {
+				break
+			}
+			line := string(r.part[:i])
+			r.part = r.part[i+1:]
+			r.onLine(line)
+		}
+		if len(r.part) > 1024 {
+			r.part = nil
+		}
+	}
 	return len(p), nil
+}
+
+// contains reports whether the captured output includes s.
+func (r *ring) contains(s string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return bytes.Contains(r.buf, []byte(s))
 }
 
 // tail returns the last lines the engine wrote, without its own noise prefix.
@@ -107,6 +133,11 @@ func (r *laneRun) launch(ctx context.Context, name string, build buildCommand, i
 	if r.stderr == nil {
 		r.stderr = &ring{}
 	}
+	if name == "dnstt-client" {
+		// Its KCP window log lines carry the queue signal the pool watches
+		// for congestion.
+		r.stderr.onLine = r.observeKCP
+	}
 	// Xray logs to stdout, so both streams are kept for the error message.
 	cmd.Stdout = r.stderr
 	cmd.Stderr = r.stderr
@@ -120,6 +151,11 @@ func (r *laneRun) launch(ctx context.Context, name string, build buildCommand, i
 	go func() { defer r.wg.Done(); cmd.Wait(); close(exited) }()
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
+	// dnstt-client logs "effective MTU" right after its local listener is up.
+	// A TCP connect probe would open an empty stream through the tunnel to
+	// the server's SSH target (Dropbear reports "Exit before auth"), so wait
+	// for that log line instead of connecting.
+	waitForLog := name == "dnstt-client"
 	for {
 		select {
 		case <-exited:
@@ -127,6 +163,18 @@ func (r *laneRun) launch(ctx context.Context, name string, build buildCommand, i
 		case <-ctx.Done():
 			return "", fmt.Errorf("%s startup cancelled or timed out", name)
 		case <-ticker.C:
+			if waitForLog {
+				if r.stderr.contains("effective MTU") {
+					select {
+					case <-exited:
+						return "", fmt.Errorf("%s exited during setup%s", name, r.diagnostic())
+					default:
+					}
+					r.watch(func() { <-exited })
+					return ep, nil
+				}
+				continue
+			}
 			c, e := aggregate.Direct(ctx, ep)
 			if e != nil {
 				continue

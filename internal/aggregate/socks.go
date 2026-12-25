@@ -38,18 +38,29 @@ type Stats struct {
 // Stall is an optional extra penalty (recent dial failures or stalls).
 // Failed is told when a dial attempt on this lane fails or times out, so the
 // owner can probe it without waiting for the next tick.
+// Priority reports how many DNS priority streams the lane carries right now;
+// new bulk streams rank a lane serving lookups lower (nil means none).
 type Lane struct {
-	Dial    Dial
-	Load    func() int
-	Rate    func() int64
-	Latency func() int64
-	Stall   func() int64
-	Failed  func()
+	Dial     Dial
+	Load     func() int
+	Rate     func() int64
+	Latency  func() int64
+	Stall    func() int64
+	Failed   func()
+	Priority func() int
 }
 
-// hedgeDelay is how long the first session gets to answer before the next
-// session is tried in parallel. It is a variable so tests can shorten it.
-var hedgeDelay = 1200 * time.Millisecond
+// hedgeDelay overrides the adaptive hedged-dial window; zero derives it from
+// the first lane's measured round trip. Tests set it directly.
+var hedgeDelay time.Duration
+
+var (
+	// hedgeDefault is the hedge window when no round-trip measurement exists.
+	hedgeDefault = 1200 * time.Millisecond
+	// hedgeMin and hedgeMax bound the adaptive window.
+	hedgeMin = 600 * time.Millisecond
+	hedgeMax = 3 * time.Second
+)
 
 type Server struct {
 	Sessions []string // legacy CLI
@@ -57,9 +68,15 @@ type Server struct {
 	// LiveLanes snapshots ready sessions for a new connection only.
 	LiveLanes func() []Lane
 	// UDPLanes is nil for TCP-only profiles and fixed forwarders.
-	UDPLanes         func() []UDPLane
+	UDPLanes func() []UDPLane
+	// HostLimit caps concurrent TCP streams per destination host (0 uses the
+	// default 8; a negative value disables the gate).
+	HostLimit        int
 	next             atomic.Uint64
 	active, down, up atomic.Int64
+	gateOnce         sync.Once
+	gateLimit        int
+	hostGate         *hostGate
 }
 
 func (s *Server) Stats() Stats {
@@ -162,41 +179,65 @@ func (s *Server) handle(ctx context.Context, c net.Conn, lanes []Lane, target st
 		}
 		return
 	}
+	// Name resolution is tiny but everything waits on it: DNS streams bypass
+	// the per-host gate and rank lanes that are carrying lookups normally.
+	priority := isDNSFlow(addr)
+	if target == "" {
+		host, port, _ := net.SplitHostPort(addr)
+		if !priority && !bypassHost(host, port) {
+			if gate := s.gate(); gate != nil {
+				release, err := gate.acquire(ctx, strings.ToLower(strings.Trim(host, "[]")))
+				if err != nil {
+					reply(c, 5)
+					return
+				}
+				defer release()
+			}
+		}
+	}
+	// The 12 s request-parse deadline must not expire while a stream waits in
+	// the per-host queue.
+	_ = c.SetDeadline(time.Time{})
+	ctx = context.WithValue(ctx, priorityKey{}, priority)
 	// Increment once per application stream, even when other goroutines
 	// are failing over concurrently; never retry after forwarding bytes.
 	start := int((s.next.Add(1) - 1) % uint64(len(lanes)))
-	upstream := dialLanes(ctx, rank(lanes, start), addr)
-	c.SetDeadline(time.Time{})
-	if upstream == nil {
-		if target == "" {
-			reply(c, 5)
+	ordered := rankFor(lanes, start, priority)
+	if target != "" {
+		// Internal fixed-destination bridge of a local engine: plain relay.
+		upstream, _ := dialLanes(ctx, ordered, addr)
+		c.SetDeadline(time.Time{})
+		if upstream == nil {
+			return
 		}
+		defer upstream.Close()
+		drop := context.AfterFunc(ctx, func() { upstream.Close() })
+		defer drop()
+		if scoped, ok := upstream.(interface{ SessionContext() context.Context }); ok {
+			retire := context.AfterFunc(scoped.SessionContext(), func() { c.Close(); upstream.Close() })
+			defer retire()
+		}
+		s.active.Add(1)
+		defer s.active.Add(-1)
+		done := make(chan struct{})
+		go func() {
+			relay(upstream, c, &s.up)
+			close(done)
+		}()
+		relay(c, upstream, &s.down)
+		<-done
 		return
 	}
-	defer upstream.Close()
-	drop := context.AfterFunc(ctx, func() { upstream.Close() })
-	defer drop()
 	// A retired session can return EOF even though the application has left
 	// its sending side open. Unblock both copies, including an idle client.
-	if scoped, ok := upstream.(interface{ SessionContext() context.Context }); ok {
-		retire := context.AfterFunc(scoped.SessionContext(), func() { c.Close(); upstream.Close() })
-		defer retire()
-	}
-	if target == "" && reply(c, 0) != nil {
-		return
-	}
 	s.active.Add(1)
 	defer s.active.Add(-1)
-	// Allow response data after a client sends a TCP half-close. Cancel
-	// both directions immediately if either copy fails or the run stops.
-	done := make(chan struct{})
-	go func() {
-		relay(upstream, c, &s.up)
-		close(done)
-	}()
-	relay(c, upstream, &s.down)
-	<-done
+	s.stream(ctx, c, ordered, addr)
 }
+
+// dnsPriorityPenalty is how many stream-equivalents a lane carrying DNS
+// lookups is penalised for new bulk streams.
+const dnsPriorityPenalty = 2
 
 // laneScore estimates how much a new stream would suffer on this lane. Active
 // streams dominate, so short-lived flows still spread across online sessions.
@@ -204,6 +245,10 @@ func (s *Server) handle(ctx context.Context, c net.Conn, lanes []Lane, target st
 // failed last probe, or a recent dial failure ranks behind its siblings:
 // adding flows to a congested lane deepens the queue for every stream on it.
 func laneScore(l Lane) int64 {
+	return scoreLane(l, false)
+}
+
+func scoreLane(l Lane, priority bool) int64 {
 	const unit = int64(1_000_000)
 	load := 0
 	if l.Load != nil {
@@ -230,17 +275,30 @@ func laneScore(l Lane) int64 {
 	if l.Stall != nil {
 		score += l.Stall() * 2 * unit
 	}
+	// A lane serving DNS lookups keeps room for them: new bulk streams prefer
+	// their siblings. Lookups themselves do not pay this penalty.
+	if !priority && l.Priority != nil {
+		if n := l.Priority(); n > 0 {
+			score += int64(min(n, 4)) * dnsPriorityPenalty * unit
+		}
+	}
 	return score
 }
 
 // rank orders the lanes for one stream: least congested first by laneScore,
 // with the rotating start index breaking ties.
 func rank(lanes []Lane, start int) []Lane {
+	return rankFor(lanes, start, false)
+}
+
+// rankFor orders lanes for a bulk stream or, when priority is set, for a DNS
+// lookup that ignores the priority penalty.
+func rankFor(lanes []Lane, start int, priority bool) []Lane {
 	ordered := make([]Lane, 0, len(lanes))
 	used := make([]bool, len(lanes))
 	scores := make([]int64, len(lanes))
 	for i := range lanes {
-		scores[i] = laneScore(lanes[i])
+		scores[i] = scoreLane(lanes[i], priority)
 	}
 	for len(ordered) < len(lanes) {
 		best, bestScore := -1, int64(0)
@@ -259,15 +317,41 @@ func rank(lanes []Lane, start int) []Lane {
 	return ordered
 }
 
-// dialLanes starts on the best session and, if it has not answered after
-// hedgeDelay, starts the next session in parallel. The first connection to
-// succeed wins and the rest are cancelled; a failed attempt moves on at once.
-// A session that has gone silent therefore costs a stream one hedge delay
-// instead of the whole dial timeout.
-func dialLanes(ctx context.Context, lanes []Lane, addr string) net.Conn {
+// hedgeFor is how long the first lane gets to answer before the next one is
+// tried in parallel: twice its measured round trip, bounded to 0.6-3 s (or
+// the fixed default when no measurement exists).
+func hedgeFor(l Lane) time.Duration {
+	if hedgeDelay > 0 {
+		return hedgeDelay
+	}
+	d := hedgeDefault
+	if l.Latency != nil {
+		if rtt := l.Latency(); rtt > 0 {
+			d = time.Duration(rtt) * 2 * time.Millisecond
+		}
+	}
+	if d < hedgeMin {
+		d = hedgeMin
+	}
+	if d > hedgeMax {
+		d = hedgeMax
+	}
+	return d
+}
+
+// dialLanes starts on the best session and, if it has not answered after the
+// hedged-dial delay, starts the next session in parallel. The first
+// connection to succeed wins and the rest are cancelled; a failed attempt
+// moves on at once. A session that has gone silent therefore costs a stream
+// one hedge delay instead of the whole dial timeout.
+func dialLanes(ctx context.Context, lanes []Lane, addr string) (net.Conn, int) {
 	overall, finish := context.WithTimeout(ctx, 30*time.Second)
 	defer finish()
-	results := make(chan net.Conn, len(lanes))
+	type result struct {
+		conn net.Conn
+		lane int
+	}
+	results := make(chan result, len(lanes))
 	cancels := make([]context.CancelFunc, len(lanes))
 	started, pending := 0, 0
 	start := func() {
@@ -285,20 +369,20 @@ func dialLanes(ctx context.Context, lanes []Lane, addr string) net.Conn {
 					lanes[i].Failed()
 				}
 				cancel()
-				results <- nil
+				results <- result{nil, i}
 				return
 			}
 			cancel()
-			results <- conn
+			results <- result{conn, i}
 		}()
 	}
 	start()
-	hedge := time.NewTicker(hedgeDelay)
-	defer hedge.Stop()
+	ticker := time.NewTicker(hedgeFor(lanes[0]))
+	defer ticker.Stop()
 	for pending > 0 {
 		var tick <-chan time.Time
 		if started < len(lanes) {
-			tick = hedge.C
+			tick = ticker.C
 		}
 		select {
 		case <-overall.Done():
@@ -307,25 +391,25 @@ func dialLanes(ctx context.Context, lanes []Lane, addr string) net.Conn {
 					c()
 				}
 			}
-			return nil
+			return nil, -1
 		case <-tick:
 			start()
-		case conn := <-results:
+		case r := <-results:
 			pending--
-			if conn != nil {
+			if r.conn != nil {
 				for _, c := range cancels {
 					if c != nil {
 						c()
 					}
 				}
-				return conn
+				return r.conn, r.lane
 			}
 			if pending == 0 && started < len(lanes) {
 				start()
 			}
 		}
 	}
-	return nil
+	return nil, -1
 }
 
 type counter struct {
