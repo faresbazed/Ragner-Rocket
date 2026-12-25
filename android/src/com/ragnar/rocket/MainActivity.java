@@ -218,8 +218,8 @@ public final class MainActivity extends Activity {
                         break;
                     case "parse":
                     case "export": {
-                        byte[] request = raw.getBytes(StandardCharsets.UTF_8);
-                        byte[] reply = op.equals("parse") ? Native.importProfiles(request) : Native.exportProfile(request);
+                        byte[] body = raw.getBytes(StandardCharsets.UTF_8);
+                        byte[] reply = op.equals("parse") ? Native.importProfiles(body) : Native.exportProfile(body);
                         if (reply == null) return error("The configuration could not be processed.");
                         JSONObject env = new JSONObject(new String(reply, StandardCharsets.UTF_8));
                         if (!env.optBoolean("ok")) return error(env.optString("error", "The configuration could not be processed."));
