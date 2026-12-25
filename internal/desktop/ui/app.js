@@ -84,6 +84,9 @@ let state = 'loading',
   saved = [],
   selected = '',
   selectedID = '',
+  activeTab = 'xray',
+  editingID = '',
+  activeID = '',
   last = null,
   knownError = '',
   busy = false,
@@ -441,6 +444,7 @@ function renderSummary() {
   $('dnsFields').hidden = draft.dnsTunnel === 'none';
   $('keyRow').hidden = !slowdns;
   $('certRow').hidden = !slipstream;
+  $('slowdnsHint').hidden = !(slowdns && family === 'xray');
   $('resolverHint').textContent = slowdns
     ? 'Separate resolvers with commas to rotate them across sessions. SlowDNS also accepts HTTPS resolver URLs.'
     : 'Separate resolvers with commas to rotate them across sessions.';
@@ -479,6 +483,11 @@ function updateHints() {
 
 function updateRouteText() {
   if (state === 'online' || state === 'starting' || state === 'stopping') return;
+  const chosen = chosenProfile();
+  if (chosen) {
+    $('route').textContent = `${chosen.name} · ${describe(chosen).text}`;
+    return;
+  }
   if (!editorOpen) {
     $('route').textContent = 'No configuration';
     return;
@@ -498,49 +507,216 @@ function showScreen(name) {
   for (const [key, id] of Object.entries(screens)) $(id).hidden = key !== name;
 }
 
-function refreshLayout() {
-  const online = state === 'online';
-  const busyState = state === 'starting' || state === 'stopping';
-  $('empty').hidden = editorOpen || online || busyState;
-  $('setup').hidden = !editorOpen && !online && !busyState;
-  $('editorScreens').hidden = online || busyState;
-  $('sessionStatus').hidden = !online && !busyState;
-  $('onlineControls').hidden = !online;
-  $('lanes').hidden = !online;
-  $('save').disabled = !(state === 'idle' && editorOpen);
-  $('options').disabled = state !== 'idle';
-  $('profiles').disabled = state !== 'idle' && state !== 'loading' ? true : false;
-  $('power').disabled = busy || state === 'stopping' || (state === 'idle' && !editorOpen) || (!['idle', 'online', 'starting'].includes(state) && state !== 'loading');
-  if (state === 'idle') $('power').disabled = busy || !editorOpen;
+function profileFamily(p) {
+  const mode = (p && p.mode) || '';
+  return ['ssh', 'tls', 'ws', 'slowdns', 'slipstream-ssh', 'slipstream'].includes(mode) ? 'ssh' : 'xray';
 }
 
-function renderRecent() {
-  const list = $('recentList');
+function profileKey(p) {
+  return p.id || p.name || '';
+}
+
+function chosenProfile() {
+  const key = selectedID || selected;
+  if (!key) return null;
+  return saved.find((p) => profileKey(p) === key || (!selectedID && p.name === selected)) || null;
+}
+
+function editingLocked() {
+  return busy || state !== 'idle';
+}
+
+function setTabState(tab) {
+  activeTab = tab === 'ssh' ? 'ssh' : 'xray';
+  $('tabXray').setAttribute('aria-selected', String(activeTab === 'xray'));
+  $('tabSsh').setAttribute('aria-selected', String(activeTab === 'ssh'));
+}
+
+function selectProfile(p) {
+  selected = p.name || '';
+  selectedID = profileKey(p);
+  renderConfigList();
+  updateRouteText();
+  refreshLayout();
+}
+
+function setTab(tab) {
+  setTabState(tab);
+  const chosen = chosenProfile();
+  if (!chosen || profileFamily(chosen) !== activeTab) {
+    const first = saved.find((p) => profileFamily(p) === activeTab);
+    selected = first ? first.name || '' : '';
+    selectedID = first ? profileKey(first) : '';
+  }
+  $('addChoice').hidden = true;
+  $('addConfig').hidden = false;
+  renderConfigList();
+  updateRouteText();
+  refreshLayout();
+}
+
+function refreshLayout() {
+  const online = state === 'online';
+  const locked = editingLocked();
+  const chosen = chosenProfile();
+  $('setup').hidden = false;
+  $('options').disabled = locked;
+  $('save').disabled = busy || state !== 'idle' || !editorOpen;
+  $('power').disabled = busy || state === 'stopping' || !(online || state === 'starting' || (state === 'idle' && chosen));
+  $('addConfig').disabled = locked;
+  for (const el of document.querySelectorAll('#addChoice button, .configRow button')) el.disabled = locked;
+  $('autoPing').disabled = settingAuto || !online;
+  $('pingSessions').disabled = !online || !(info.stats && info.stats.online);
+}
+
+function renderConfigList() {
+  const list = $('configList');
   list.textContent = '';
-  $('recentWrap').hidden = !saved.length;
-  for (const p of saved) {
-    const row = document.createElement('button');
-    row.type = 'button';
-    row.className = 'pickerRow';
+  const items = saved.filter((p) => profileFamily(p) === activeTab);
+  const chosen = chosenProfile();
+  const empty = items.length === 0;
+  $('tabEmpty').hidden = !empty;
+  $('tabEmptyTitle').textContent = activeTab === 'ssh' ? 'No SSH configurations yet' : 'No Xray configurations yet';
+  $('tabEmptyText').textContent =
+    activeTab === 'ssh'
+      ? 'Add an SSH server, or import an SSH link or backup.'
+      : 'Add an Xray server, or import a share link or backup.';
+  $('addBox').classList.toggle('compact', !empty);
+  $('addConfig').classList.toggle('primary', empty);
+  $('addConfig').classList.toggle('accent', !empty);
+  $('addConfig').hidden = !$('addChoice').hidden;
+  const locked = editingLocked();
+  for (const p of items) {
+    const summary = describe(p);
+    const key = profileKey(p);
+    const row = document.createElement('div');
+    row.className = 'configRow';
+    row.setAttribute('role', 'listitem');
+    if (chosen && profileKey(chosen) === key) row.dataset.selected = 'true';
+    if (info.active && p.id && p.id === info.active) row.dataset.active = 'true';
+    const main = document.createElement('button');
+    main.type = 'button';
+    main.className = 'configMain';
+    main.setAttribute('aria-label', `Use ${p.name}`);
+    main.setAttribute('aria-pressed', row.dataset.selected === 'true' ? 'true' : 'false');
     const text = document.createElement('span');
-    text.className = 'pickerText';
+    text.className = 'configText';
     const name = document.createElement('strong');
     name.textContent = p.name;
     const sub = document.createElement('small');
-    sub.textContent = describe(p).text;
+    sub.textContent = `${summary.text} · ${android ? 'Android VPN' : 'Windows VPN'}`;
     text.append(name, sub);
-    row.append(text);
-    if (p.id && p.id === selectedID) row.append(icon('check'));
-    row.onclick = () => openProfileObject(p);
+    const meta = document.createElement('span');
+    meta.className = 'configMeta';
+    const badge = document.createElement('span');
+    badge.className = 'profileBadge';
+    badge.textContent = summary.udp ? 'UDP' : 'TCP';
+    badge.title = summary.udp ? 'Can carry UDP traffic' : 'TCP only';
+    meta.append(badge);
+    const check = icon('check');
+    check.classList.add('configCheck');
+    main.append(text, meta, check);
+    main.onclick = () => selectProfile(p);
+    const actions = document.createElement('div');
+    actions.className = 'rowActions';
+    const edit = document.createElement('button');
+    edit.type = 'button';
+    edit.className = 'icon action';
+    edit.title = 'Edit';
+    edit.setAttribute('aria-label', 'Edit ' + p.name);
+    edit.append(icon('pencil'));
+    edit.onclick = () => openProfileObject(p);
+    const share = document.createElement('button');
+    share.type = 'button';
+    share.className = 'icon action';
+    share.title = 'Share or export';
+    share.setAttribute('aria-label', 'Share or export ' + p.name);
+    share.append(icon('share-2'));
+    share.onclick = () => exportSavedProfile(p);
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'icon action';
+    del.title = 'Delete';
+    del.setAttribute('aria-label', 'Delete ' + p.name);
+    del.append(icon('trash-2'));
+    del.onclick = () => deleteProfile(p, false);
+    for (const button of [edit, share, del]) {
+      button.disabled = locked;
+      actions.append(button);
+    }
+    row.append(main, actions);
     list.append(row);
   }
 }
 
-function showEmpty() {
+function afterProfileList(list) {
+  saved = list || [];
+  $('count').textContent = saved.length;
+  $('count').hidden = !saved.length;
+  if (!chosenProfile()) {
+    const active = saved.find((p) => p.id && p.id === info.active);
+    const inTab = saved.find((p) => profileFamily(p) === activeTab);
+    const first = inTab || active || saved[0];
+    selected = first ? first.name || '' : '';
+    selectedID = first ? profileKey(first) : '';
+  }
+  renderConfigList();
+  updateRouteText();
+  refreshLayout();
+}
+
+function deleteProfile(p, fromLibrary) {
+  confirmAction('Delete profile?', `Remove \u201c${p.name}\u201d from this device?`, 'Delete profile', async () => {
+    const list = await api('delete', { id: p.id, name: p.name });
+    const wasSelected = selectedID === profileKey(p) || selected === p.name;
+    afterProfileList(list);
+    if (wasSelected) {
+      // Stay on the same tab; its empty state shows when the last profile went.
+      const next = saved.find((q) => profileFamily(q) === activeTab);
+      selected = next ? next.name || '' : '';
+      selectedID = next ? profileKey(next) : '';
+      renderConfigList();
+      updateRouteText();
+      refreshLayout();
+    }
+    if (fromLibrary) library();
+    else if ($('modal').open) $('modal').close();
+  });
+}
+
+async function exportSavedProfile(p) {
+  const copy = Object.assign({}, p);
+  if (!copy.name) copy.name = suggestName(copy);
+  let link = '';
+  try {
+    const reply = await api('export', copy);
+    link = typeof reply === 'string' ? reply : (reply && reply.link) || '';
+  } catch (e) {
+    link = '';
+  }
+  openExport('Export configuration', `Share or back up \u201c${p.name}\u201d.`, {
+    link,
+    json: JSON.stringify(copy, null, 2),
+    filename: `ragnar-rocket-${(p.name || 'profile').replace(/[^\w.-]+/g, '-')}.json`,
+  });
+}
+
+function closeEditor() {
   editorOpen = false;
-  selected = '';
-  selectedID = '';
-  renderRecent();
+  editingID = '';
+  if ($('editorDialog').open) $('editorDialog').close();
+  refreshLayout();
+  updateRouteText();
+}
+
+function openEditor() {
+  editorOpen = true;
+  $('addChoice').hidden = true;
+  $('addConfig').hidden = false;
+  showScreen('main');
+  if (!$('editorDialog').open) $('editorDialog').showModal();
+  $('editorDialog').scrollTop = 0;
+  renderSummary();
   refreshLayout();
   updateRouteText();
 }
@@ -548,16 +724,18 @@ function showEmpty() {
 function startManual() {
   resetEditor();
   draft = blankDraft();
-  selected = '';
-  selectedID = '';
-  editorOpen = true;
+  if (activeTab === 'ssh') {
+    draft.type = 'ssh';
+    draft.transport = 'direct';
+    draft.sshTransport = 'direct';
+    draft.sshTls = 'off';
+  }
+  editingID = '';
   $('editorTitle').textContent = 'New configuration';
-  $('addChoice').hidden = true;
-  showScreen('main');
-  renderSummary();
-  refreshLayout();
-  updateRouteText();
-  $('serverHost').focus();
+  $('name').value = '';
+  notice('');
+  openEditor();
+  (activeTab === 'ssh' ? $('host') : $('serverHost')).focus();
 }
 
 // Build the profile object the backend receives from the current editor.
@@ -684,14 +862,12 @@ async function openFields(fields) {
   fillInputs(p);
   $('sniSsh').value = p.sni || '';
   $('path').value = p.path || '/';
-  selected = '';
-  selectedID = '';
-  editorOpen = true;
+  editingID = '';
   $('editorTitle').textContent = 'New configuration';
-  showScreen('main');
-  renderSummary();
-  refreshLayout();
-  updateRouteText();
+  notice('');
+  openEditor();
+  setTabState(profileFamily(p));
+  renderConfigList();
 }
 
 async function openProfileObject(p) {
@@ -724,21 +900,20 @@ async function openProfileObject(p) {
   resetEditor();
   draftFromProfile(profile, true);
   fillInputs(profile);
+  if (!profile.path) $('path').value = '';
+  editingID = profile.id || '';
+  if (profile.id) {
+    selected = profile.name || '';
+    selectedID = profile.id;
+  }
+  $('editorTitle').textContent = profile.name || 'Edit configuration';
+  $('name').value = profile.name || '';
+  if ($('modal').open) $('modal').close();
+  notice('');
+  openEditor();
   if (profile.mode === 'slipstream') {
     notice('This old Slipstream configuration is now SSH with the Slipstream DNS tunnel; add the SSH server details and Save.');
   }
-  if (!profile.path) $('path').value = '';
-  selected = profile.name || '';
-  selectedID = profile.id || '';
-  editorOpen = true;
-  $('editorTitle').textContent = selected || 'New configuration';
-  $('name').value = selected;
-  showScreen('main');
-  renderSummary();
-  refreshLayout();
-  updateRouteText();
-  $('modal').close();
-  notice('');
 }
 
 // ---------------------------------------------------------------- dialogs
@@ -869,10 +1044,7 @@ function describe(p) {
 // ---------------------------------------------------------------- profiles
 
 function profiles(list) {
-  saved = list || [];
-  $('count').textContent = saved.length;
-  $('count').hidden = !saved.length;
-  renderRecent();
+  afterProfileList(list);
 }
 
 // Every saved profile gets an identity on the page, so both platforms can mark
@@ -975,20 +1147,7 @@ function library() {
     del.className = 'icon';
     del.setAttribute('aria-label', 'Delete ' + p.name);
     del.append(icon('trash-2'));
-    del.onclick = () =>
-      confirmAction(
-        'Delete profile?',
-        `Remove “${p.name}” from this device?`,
-        'Delete profile',
-        async () => {
-          profiles(await api('delete', { id: p.id, name: p.name }));
-          if (selected === p.name || selectedID === p.id) {
-            selected = '';
-            selectedID = '';
-          }
-          library();
-        },
-      );
+    del.onclick = () => deleteProfile(p, true);
     const result = document.createElement('span');
     result.className = 'latency';
     result.setAttribute('aria-label', 'First hop ping for ' + p.name);
@@ -1019,13 +1178,19 @@ $('save').onclick = async () => {
     $('name').focus();
     return notice('Enter a name in Remarks, then Save.');
   }
-  p.id = selectedID || newProfileId();
+  p.id = editingID || newProfileId();
   try {
     const list = await api('save', p);
-    profiles(list);
-    selected = p.name;
-    selectedID = (list.find((q) => q.id === p.id || q.name.toLowerCase() === p.name.toLowerCase()) || {}).id || p.id;
-    $('editorTitle').textContent = selected;
+    const savedList = list || [];
+    const stored =
+      savedList.find((q) => q.id === p.id) ||
+      savedList.find((q) => (q.name || '').toLowerCase() === p.name.toLowerCase()) ||
+      p;
+    selected = stored.name || p.name;
+    selectedID = profileKey(stored);
+    setTabState(profileFamily(stored));
+    profiles(savedList);
+    closeEditor();
     notice('Configuration saved.', true);
   } catch (error) {
     notice(error.message);
@@ -1040,6 +1205,8 @@ async function readClipboard() {
 }
 
 async function importFromClipboard() {
+  $('addChoice').hidden = true;
+  $('addConfig').hidden = false;
   let text = '';
   try {
     text = await readClipboard();
@@ -1090,8 +1257,13 @@ async function importText(text, source) {
     }
   }
   profiles(current);
-  $('modal').close();
-  showEmpty();
+  if (added && current.length) {
+    const first = current[0];
+    selected = first.name || '';
+    selectedID = profileKey(first);
+    setTab(profileFamily(first));
+  }
+  if ($('modal').open) $('modal').close();
   const skipped = errors.length ? ` · ${errors.length} skipped` : '';
   notice(`Imported ${added} configuration${added === 1 ? '' : 's'}${duplicates ? ` · ${duplicates} duplicate${duplicates === 1 ? '' : 's'}` : ''}${skipped}.`, true);
 }
@@ -1285,6 +1457,17 @@ function render(s) {
   info = s;
   state = s.state;
   document.body.dataset.state = state;
+  if (s.active && s.active !== activeID) {
+    activeID = s.active;
+    const act = saved.find((p) => p.id === s.active);
+    if (act) {
+      selected = act.name || '';
+      selectedID = profileKey(act);
+      const family = profileFamily(act);
+      if (family !== activeTab) setTabState(family);
+      renderConfigList();
+    }
+  }
   const idle = state === 'idle',
     online = state === 'online';
   $('state').textContent = {
@@ -1309,7 +1492,8 @@ function render(s) {
     .join(':');
   $('autoPing').disabled = settingAuto || !online;
   const learned = (s.stats.lanes || []).map((lane) => lane.hostKey).find(Boolean) || '';
-  const unpinned = !$('fingerprint').value.trim();
+  const activeProfile = saved.find((p) => p.id && p.id === s.active) || chosenProfile();
+  const unpinned = !(activeProfile && (activeProfile.fingerprint || '').trim());
   $('hostKeyNote').hidden = !(online && learned && unpinned);
   if (learned) {
     $('pinHostKey').dataset.key = learned;
@@ -1337,7 +1521,6 @@ function render(s) {
   if (s.error && knownError !== s.error) notice(s.error);
   knownError = s.error;
   refreshLayout();
-  if (idle && editorOpen) $('editorTitle').textContent = selected || 'New configuration';
 }
 
 async function refresh() {
@@ -1372,9 +1555,8 @@ form.onsubmit = async (e) => {
   e.preventDefault();
   if (busy || !['idle', 'starting', 'online'].includes(state)) return;
   const connecting = state === 'idle';
-  if (connecting && !editorOpen) return;
-  const p = connecting ? buildProfile() : {};
-  if (connecting && !p.name) p.name = suggestName(p);
+  const p = connecting ? chosenProfile() : {};
+  if (connecting && !p) return notice('Select a configuration first, or add one.');
   busy = true;
   ++generation;
   clearTimeout(timer);
@@ -1406,18 +1588,29 @@ document.querySelectorAll('[data-reveal]').forEach((button) => {
 
 $('addConfig').onclick = () => {
   $('addChoice').hidden = false;
-  $('addIdle').hidden = true;
+  $('addConfig').hidden = true;
 };
 $('addCancel').onclick = () => {
   $('addChoice').hidden = true;
-  $('addIdle').hidden = false;
+  $('addConfig').hidden = false;
 };
 $('addManual').onclick = startManual;
 $('addClipboard').onclick = importFromClipboard;
 
+$('tabXray').onclick = () => setTab('xray');
+$('tabSsh').onclick = () => setTab('ssh');
+
 $('editorBack').onclick = () => {
-  showEmpty();
+  closeEditor();
   notice('');
+};
+$('editorDialog').onclose = () => {
+  if (editorOpen) {
+    editorOpen = false;
+    editingID = '';
+    refreshLayout();
+    updateRouteText();
+  }
 };
 $('transportBack').onclick = () => showScreen('main');
 $('tlsBack').onclick = () => showScreen('main');
@@ -1539,8 +1732,8 @@ $('pinHostKey').onclick = async () => {
   if (!key) return;
   $('fingerprint').value = key;
   $('hostKeyNote').hidden = true;
-  const profile = saved.find((p) => p.id && p.id === selectedID);
-  if (!profile) return notice('Key filled in. Save the configuration to keep it.', true);
+  const profile = saved.find((p) => p.id && p.id === (info.active || selectedID)) || chosenProfile();
+  if (!profile) return notice('Connect the profile and pin the key after saving it.');
   try {
     profiles(await api('save', { ...profile, fingerprint: key }));
     notice('Key pinned to this profile.', true);
@@ -1561,25 +1754,19 @@ document.addEventListener('visibilitychange', () => {
 
 (async function init() {
   adjust($('sessions').value);
+  setTabState(activeTab);
   renderSummary();
+  renderConfigList();
   refreshLayout();
+  updateRouteText();
   if (token) {
     try {
       profiles(await api('profiles'));
+      const chosen = chosenProfile();
+      if (chosen && profileFamily(chosen) !== activeTab) setTab(profileFamily(chosen));
     } catch (e) {
       notice(e.message);
     }
-  }
-  if (android) {
-    try {
-      const current = JSON.parse(android.call('current', '{}')).value;
-      if (current) await openProfileObject(current);
-      else showEmpty();
-    } catch {
-      showEmpty();
-    }
-  } else {
-    showEmpty();
   }
   refresh();
 })();

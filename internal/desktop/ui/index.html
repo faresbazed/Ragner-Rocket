@@ -56,40 +56,65 @@
         </div>
       </section>
 
-      <section id="empty" class="emptyState" hidden>
-        <div class="emptyCard">
-          <img src="mark.png" alt="" class="emptyMark" />
-          <h1>No configurations yet</h1>
-          <p>
-            Ragnar-Rocket starts with nothing configured. Add a server once and every app goes through the
-            VPN.
-          </p>
-          <div class="emptyActions" id="addIdle">
-            <button type="button" class="primary" id="addConfig"><i data-icon="plus"></i>Add configuration</button>
-          </div>
-          <div class="emptyActions" id="addChoice" hidden>
-            <button type="button" class="accent" id="addManual"><i data-icon="sliders-horizontal"></i>Manually</button>
-            <button type="button" class="accent" id="addClipboard">
-              <i data-icon="clipboard-paste"></i>Import from clipboard
-            </button>
-            <button type="button" class="accent" id="addFile"><i data-icon="folder-open"></i>Import from file</button>
-            <button type="button" class="quiet" id="addCancel">Cancel</button>
-          </div>
-          <div id="recentWrap" hidden>
-            <div class="sectionLabel">Saved configurations</div>
-            <div id="recentList" class="pickerList"></div>
-          </div>
-        </div>
-      </section>
-
-      <form id="setup" autocomplete="off" novalidate hidden>
+      <form id="setup" autocomplete="off" novalidate>
         <p id="sessionStatus" role="status" hidden></p>
         <div id="hostKeyNote" hidden>
           <p class="hint" id="hostKeyText"></p>
           <button type="button" id="pinHostKey" class="accent">Pin this key</button>
         </div>
-        <p class="hint" id="udpHint" role="status"></p>
 
+        <div id="configs">
+          <div class="configsHead">
+            <div class="sectionLabel">Saved configurations</div>
+            <h2 class="configsTitle">Configurations</h2>
+          </div>
+          <div class="tabs" role="tablist" aria-label="Configuration family">
+            <button type="button" class="tab" id="tabXray" role="tab" aria-selected="true" aria-controls="configList">Xray</button>
+            <button type="button" class="tab" id="tabSsh" role="tab" aria-selected="false" aria-controls="configList">SSH</button>
+          </div>
+          <div id="tabEmpty" class="tabEmpty" hidden>
+            <img src="mark.png" alt="" class="emptyMark" />
+            <h3 id="tabEmptyTitle">No Xray configurations yet</h3>
+            <p id="tabEmptyText">Add an Xray server, or import a share link or backup.</p>
+          </div>
+          <div id="configList" class="configList" role="list" aria-label="Configurations"></div>
+          <div id="addBox" class="addBox">
+            <button type="button" class="primary" id="addConfig"><i data-icon="plus"></i>Add configuration</button>
+            <div class="emptyActions" id="addChoice" hidden>
+              <button type="button" class="accent" id="addManual"><i data-icon="sliders-horizontal"></i>Manually</button>
+              <button type="button" class="accent" id="addClipboard">
+                <i data-icon="clipboard-paste"></i>Import from clipboard
+              </button>
+              <button type="button" class="accent" id="addFile"><i data-icon="folder-open"></i>Import from file</button>
+              <button type="button" class="quiet" id="addCancel">Cancel</button>
+            </div>
+          </div>
+        </div>
+
+        <label class="autoCheck"><input type="checkbox" id="autoPing" disabled />Auto-ping sessions</label>
+        <div id="onlineControls" hidden>
+          <button type="button" class="accent" id="pingSessions">Ping all sessions</button>
+        </div>
+        <ol id="lanes" aria-label="Session details" hidden></ol>
+        <template id="laneTemplate">
+          <li>
+            <div class="laneInfo">
+              <strong></strong> <span class="laneState"></span>
+              <span class="laneResolver"></span>
+            </div>
+            <div class="laneRates">
+              <span><i data-icon="arrow-down"></i><span class="laneDown" aria-label="Download"></span></span>
+              <span><i data-icon="arrow-up"></i><span class="laneUp" aria-label="Upload"></span></span>
+            </div>
+            <button type="button" class="quiet lanePing">Ping<span class="latency"></span></button>
+          </li>
+        </template>
+      </form>
+    </main>
+
+    <dialog id="editorDialog" class="editorDialog" aria-labelledby="editorTitle">
+      <div class="editorBody">
+        <p class="hint" id="udpHint" role="status"></p>
         <fieldset id="options" disabled>
           <div id="editorScreens">
             <!-- Main server edit screen -->
@@ -246,6 +271,10 @@
                   <p class="hint" id="resolverHint">
                     Separate resolvers with commas to rotate them across sessions. SlowDNS also accepts HTTPS
                     resolver URLs.
+                  </p>
+                  <p class="hint" id="slowdnsHint" hidden>
+                    Direct Xray over SlowDNS: connects through the DNS tunnel to the server's Xray/HAProxy
+                    entry; no SSH username or password is needed.
                   </p>
                 </div>
               </div>
@@ -477,27 +506,8 @@
             </section>
           </div>
         </fieldset>
-
-        <label class="autoCheck"><input type="checkbox" id="autoPing" disabled />Auto-ping sessions</label>
-        <div id="onlineControls" hidden>
-          <button type="button" class="accent" id="pingSessions">Ping all sessions</button>
-        </div>
-        <ol id="lanes" aria-label="Session details" hidden></ol>
-        <template id="laneTemplate">
-          <li>
-            <div class="laneInfo">
-              <strong></strong> <span class="laneState"></span>
-              <span class="laneResolver"></span>
-            </div>
-            <div class="laneRates">
-              <span><i data-icon="arrow-down"></i><span class="laneDown" aria-label="Download"></span></span>
-              <span><i data-icon="arrow-up"></i><span class="laneUp" aria-label="Upload"></span></span>
-            </div>
-            <button type="button" class="quiet lanePing">Ping<span class="latency"></span></button>
-          </li>
-        </template>
-      </form>
-    </main>
+      </div>
+    </dialog>
     <footer class="container">
       <span id="activity"></span><span>Ragnar-Rocket <span id="version"></span></span>
     </footer>
@@ -577,7 +587,8 @@
         <h3>Transports and TLS</h3>
         <p>
           Open Transport to choose the transport, host and path. SlowDNS / Slipstream is an optional DNS
-          tunnel under both Xray and SSH; the HTTP proxy, payload and SSH SSL options are optional too. Open
+          tunnel under both Xray and SSH; Xray over SlowDNS connects directly without an SSH login. The
+          HTTP proxy, payload and SSH SSL options are optional too. Open
           TLS for SNI, fingerprint, REALITY and other certificate options. Supported Xray transports are
           TCP, WebSocket, gRPC, XHTTP, HTTPUpgrade, KCP and HTTP header. H2 and QUIC are read from imports but
           Xray no longer offers them.

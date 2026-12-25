@@ -190,8 +190,12 @@ func prepare(p Profile) (plan, error) {
 		q.ssh = true
 	case "slowdns", "slowdns-xray":
 		q.dns = true
-		q.ssh = true
 		q.xray = p.Mode == "slowdns-xray"
+		// Xray can run directly over SlowDNS: dnstt-client carries the Xray
+		// connection to the server's SlowDNS target (the panel's HAProxy/Xray
+		// entry), so no SSH login is needed. Giving SSH credentials keeps the
+		// older SSH-over-SlowDNS path working; plain slowdns always uses SSH.
+		q.ssh = p.Mode == "slowdns" || p.Username != "" || p.Password != "" || p.PrivateKey != "" || p.KeyPassphrase != ""
 	case "slipstream", "slipstream-xray":
 		q.slip = true
 		q.xray = p.Mode == "slipstream-xray"
@@ -219,6 +223,9 @@ func prepare(p Profile) (plan, error) {
 			return q, errors.New("proxy cannot point to this listener")
 		}
 		q.proxy = u
+	}
+	if q.dns && q.xray && !q.ssh && q.proxy != nil {
+		return q, errors.New("remove the proxy: Xray over SlowDNS connects directly through the DNS tunnel")
 	}
 	if p.SNI != "" && !validHost(p.SNI) {
 		return q, errors.New("invalid TLS server name")
@@ -371,6 +378,18 @@ func Start(ctx context.Context, p Profile) (*Run, error) {
 	return r, nil
 }
 
+// relayUpstream is the address the Xray relay dials through this lane's
+// dialer. Without SSH, SlowDNS is a fixed forwarder: dnstt-client carries
+// every stream it accepts to the server's SlowDNS target, so the relay
+// dials its local listener instead of the link's server address. With
+// SSH or Slipstream the dialer itself resolves the link's address.
+func relayUpstream(q plan, endpoint, target string) string {
+	if q.dns && !q.ssh {
+		return endpoint
+	}
+	return target
+}
+
 func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string) (aggregate.Dial, error) {
 	dial := aggregate.Dial(aggregate.Direct)
 	var endpoint string
@@ -419,13 +438,14 @@ func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string)
 		target := net.JoinHostPort(q.peer.host, strconv.Itoa(q.peer.port))
 		var e error
 		relay := target
+		upstream := relayUpstream(q, endpoint, target)
 		nativeUDP := q.peer.udp || q.allowsUDP() && (q.peer.protocol == "socks" || q.peer.protocol == "shadowsocks")
 		if !nativeUDP {
 			ln, err := listen(0)
 			if err != nil {
 				return nil, errors.New("cannot reserve an Xray relay port")
 			}
-			r.watch(func() { aggregate.Forward(r.ctx, ln, dial, target) })
+			r.watch(func() { aggregate.Forward(r.ctx, ln, dial, upstream) })
 			relay = local(ln.Addr().(*net.TCPAddr).Port)
 		}
 		// Xray would reject a certificate the profile cannot accept only after
