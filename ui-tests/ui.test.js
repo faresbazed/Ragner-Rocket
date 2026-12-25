@@ -45,7 +45,7 @@ const PROFILE = {
 
 function statusIdle(over = {}) {
   return {
-    version: '0.5.2', windows: false, admin: false, state: 'idle', error: '', seconds: 0, port: 0,
+    version: '0.5.3', windows: false, admin: false, state: 'idle', error: '', seconds: 0, port: 0,
     mode: '', sessions: 0, vpn: true, active: '',
     stats: { up: 0, down: 0, active: 0, running: false, udpEnabled: false, lanes: [], online: 0, reconnecting: 0, standby: 0, autoPing: false },
     ...over,
@@ -54,7 +54,7 @@ function statusIdle(over = {}) {
 
 function statusOnline(over = {}) {
   return {
-    version: '0.5.2', windows: false, admin: false, state: 'online', error: '', seconds: 5, port: 1080,
+    version: '0.5.3', windows: false, admin: false, state: 'online', error: '', seconds: 5, port: 1080,
     mode: 'slowdns-xray', sessions: 8, vpn: true, active: 'p1',
     stats: {
       up: 0, down: 0, active: 1, running: true, udpEnabled: false,
@@ -227,6 +227,8 @@ async function boxes(page, selector) {
     // SlowDNS hints must be padded off the card border.
     await page.click('#dnsTunnelRow');
     await page.locator('#pickerList .pickerRow', { hasText: 'SlowDNS' }).first().click();
+    assert((await page.inputValue('#sessions')) === '4', `${tag}: choosing SlowDNS offers the 4-session default`);
+    assert((await page.textContent('#sessionsHint')).includes('one resolver'), `${tag}: SlowDNS sessions hint mentions one resolver`);
     const hint = await page.evaluate(() => {
       const group = document.querySelector('#dnsGroup').getBoundingClientRect();
       const out = {};
@@ -289,7 +291,7 @@ async function boxes(page, selector) {
     await page.waitForFunction(() => !document.querySelector('#editorDialog').open);
     const saved = calls.filter(([op]) => op === 'save').pop();
     assert(saved && saved[1].serverPort === 443 && typeof saved[1].serverPort === 'number', `${tag}: saved serverPort is the number 443 (${saved && JSON.stringify(saved[1].serverPort)})`);
-    assert(saved && saved[1].sessions === 8 && typeof saved[1].sessions === 'number', `${tag}: saved sessions is the number 8 (${saved && JSON.stringify(saved[1].sessions)})`);
+    assert(saved && saved[1].sessions === 4 && typeof saved[1].sessions === 'number', `${tag}: saved SlowDNS sessions is the number 4 (${saved && JSON.stringify(saved[1].sessions)})`);
     assert(pageErrors.length === 0, `${tag}: no uncaught JS errors ` + pageErrors.join('; '));
     await context.close();
   }
@@ -310,7 +312,7 @@ async function boxes(page, selector) {
             return JSON.stringify({
               value: {
                 state: 'online', mode: 'slowdns-xray', port: 1080, sessions: 8, vpn: true, seconds: 5,
-                version: '0.5.2', error: '',
+                version: '0.5.3', error: '',
                 stats: {
                   up: 0, down: 0, active: 1, running: true, udpEnabled: false,
                   lanes: [{ id: 1, state: 'online', resolver: '188.31.250.128:53', pingMs: null, up: 0, down: 0, active: 1 }],

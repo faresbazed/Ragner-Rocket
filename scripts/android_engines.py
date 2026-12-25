@@ -18,6 +18,7 @@ import tarfile
 import tempfile
 import zipfile
 
+from dnstt_patch import apply as patch_dnstt
 from engines import verified
 
 # Go arch, Rust arch, ELF e_machine, official Android Xray release digest.
@@ -63,6 +64,7 @@ def build(args, work):
     notices.mkdir(parents=True, exist_ok=True)
     dnstt = extract(args.cache, work / 'dnstt', DNSTT_URL,
                     '47be954e5310ef4b74314da052c45f2b5957d4229102afd6e3e75df06e7d7fe5')
+    patch_dnstt(dnstt)
     slip = extract(args.cache, work / 'slip', SLIP_URL,
                    '9a492520a60eec6dcefd9da1c0e1409334fdf63e58132c5f8ef4b7da736a15d1')
     pico = extract(args.cache, work / 'pico', PICO_URL,
@@ -87,7 +89,7 @@ def build(args, work):
         args.cache / 'openssl-3.6.2-LICENSE', '7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a'))
     (notices / 'ENGINE-SOURCES.txt').write_text(
         'Android Xray-core v26.12.22 (MPL 2.0): https://github.com/XTLS/Xray-core/tree/v26.12.22\n'
-        f'DNSTT (CC0): {DNSTT_URL}\nSlipstream (Apache 2.0): {SLIP_URL}\n'
+        f'DNSTT (CC0): {DNSTT_URL} + Ragnar Turbo client patch (scripts/dnstt_patch.py)\nSlipstream (Apache 2.0): {SLIP_URL}\n'
         f'picoquic: {PICO_URL}\npicotls: {TLS_URL}\npicotest: {TEST_URL}\n'
         'OpenSSL (Apache 2.0): https://github.com/openssl/openssl/tree/openssl-3.6.2\n'
         'Build: scripts/android_engines.py sets CMake paths for Android static OpenSSL and picotls.\n')

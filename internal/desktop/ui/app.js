@@ -7,6 +7,9 @@ history.replaceState(null, '', location.pathname);
 const form = $('setup');
 
 const DEFAULT_SESSIONS = 8;
+// A single SlowDNS resolver serialises every lane sharing it; a handful of
+// lanes is faster than a crowd on one resolver queue.
+const SLOWDNS_SESSIONS = 4;
 
 const TYPES = {
   vless: { label: 'VLESS', family: 'xray', sub: 'Xray · UUID' },
@@ -538,9 +541,17 @@ function renderSummary() {
   $('keyRow').hidden = !slowdns;
   $('certRow').hidden = !slipstream;
   $('slowdnsHint').hidden = !(slowdns && family === 'xray');
+  const resolverCount = String($('resolver').value || '').split(',').map((s) => s.trim()).filter(Boolean).length;
   $('resolverHint').textContent = slowdns
-    ? 'Separate resolvers with commas to rotate them across sessions. SlowDNS also accepts HTTPS resolver URLs.'
+    ? resolverCount <= 1
+      ? 'SlowDNS also accepts HTTPS resolver URLs. One resolver carries every session: add more resolvers (comma-separated) to run more lanes in parallel.'
+      : 'Separate resolvers with commas; sessions rotate across them in order. SlowDNS also accepts HTTPS resolver URLs.'
     : 'Separate resolvers with commas to rotate them across sessions.';
+  $('sessionsHint').textContent = slowdns
+    ? resolverCount <= 1
+      ? 'SlowDNS on one resolver: 2–4 sessions is usually fastest; each extra session shares the same resolver queue.'
+      : 'SlowDNS rotates sessions across your resolvers. About one session per resolver is usually fastest; extra sessions share each resolver queue.'
+    : 'One session carries the first connection; more join as parallel streams need them, up to this limit.';
   updateHints();
 }
 
@@ -1775,7 +1786,13 @@ $('trNameRow').onclick = () =>
   });
 $('dnsTunnelRow').onclick = () =>
   openPicker('SlowDNS / Slipstream', DNS_TUNNELS, draft.dnsTunnel, (value) => {
+    const previous = draft.dnsTunnel;
     draft.dnsTunnel = value;
+    // Offer the sensible SlowDNS default when switching from another mode
+    // while the session count is still the untouched default.
+    if (value === 'slowdns' && previous !== 'slowdns' && toInt($('sessions').value, DEFAULT_SESSIONS) === DEFAULT_SESSIONS) {
+      adjust(SLOWDNS_SESSIONS);
+    }
     renderSummary();
   });
 $('sshTrNameRow').onclick = () =>
@@ -1848,6 +1865,7 @@ $('minus').onclick = () => adjust(toInt($('sessions').value, 1) - 1);
 $('plus').onclick = () => adjust(toInt($('sessions').value, 1) + 1);
 
 for (const id of ['proxy', 'extra']) $(id).oninput = updateHints;
+$('resolver').oninput = renderSummary;
 
 $('pinHostKey').onclick = async () => {
   const key = $('pinHostKey').dataset.key;

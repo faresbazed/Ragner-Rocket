@@ -29,8 +29,10 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
-// Keep in sync with VpnService.Builder.setMtu.
-const mtu = 1400
+// Keep in sync with VpnService.Builder.setMtu. 1368 leaves room for the SSH
+// and DNS-tunnel (KCP) headers inside the tunnel without fragmenting every
+// packet.
+const mtu = 1368
 
 type Tunnel struct {
 	ctx         context.Context
@@ -218,10 +220,19 @@ func (t *Tunnel) forwardTCP(req *tcp.ForwarderRequest) {
 	<-sent
 }
 
+// Relay copies in 96 KiB chunks from a reused pool so a high-latency tunnel
+// keeps its pipe full without one bulk flow monopolising a lane.
+var relayBuffers = sync.Pool{New: func() any {
+	b := make([]byte, 96*1024)
+	return &b
+}}
+
 // Preserve TCP half-closes, including the response after a client ends its
 // upload. Bound the lifetime of a stream left half-open by an abandoned app.
 func relay(dst, src net.Conn) {
-	_, err := io.Copy(dst, src)
+	buf := relayBuffers.Get().(*[]byte)
+	_, err := io.CopyBuffer(dst, src, *buf)
+	relayBuffers.Put(buf)
 	if cw, ok := dst.(interface{ CloseWrite() error }); ok && err == nil && cw.CloseWrite() == nil {
 		dst.SetReadDeadline(time.Now().Add(2 * time.Minute))
 		return

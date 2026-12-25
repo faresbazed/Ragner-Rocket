@@ -338,7 +338,7 @@
                   <div class="scale" aria-hidden="true">
                     <span>1</span><span>8</span><span>16</span><span>24</span><span>32</span>
                   </div>
-                  <p class="hint">
+                  <p class="hint" id="sessionsHint">
                     One session carries the first connection; more join as parallel streams need them, up to
                     this limit.
                   </p>
@@ -595,9 +595,9 @@
         </p>
         <h3>Sessions</h3>
         <p>
-          One session carries the first connection and more join on demand up to your chosen limit. A
-          stalled session is skipped as soon as the next one answers, and a failed stream is moved to a
-          standby session.
+          One session carries the first connection and more join on demand up to your chosen limit. New
+          streams avoid a session carrying heavy traffic or with a slow ping, and probes pause while a
+          session is busy. With SlowDNS on a single resolver, 2–4 sessions is usually fastest.
         </p>
         <h3>UDP and DNS</h3>
         <p>

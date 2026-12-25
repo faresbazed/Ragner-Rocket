@@ -8,10 +8,10 @@
 ; only by the optional Slipstream engine). WebView2 is not used by the app.
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.5.2"
+  !define APP_VERSION "0.5.3"
 !endif
 !ifndef APP_VERSION_4
-  !define APP_VERSION_4 "0.5.2.0"
+  !define APP_VERSION_4 "0.5.3.0"
 !endif
 !ifndef ADAPTER_ID
   !define ADAPTER_ID "SWD\WINTUN\{47a85a79-73ba-3f43-4299-94f4ea33c357}"

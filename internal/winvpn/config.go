@@ -112,9 +112,14 @@ func settings(executable, dir string, socksPort int, mode, resolver string, allo
 	}
 	dns["servers"] = servers
 	return json.Marshal(object{
-		"log":       object{"level": "info", "timestamp": false},
-		"dns":       dns,
-		"inbounds":  []object{{"type": "tun", "interface_name": "Ragnar-Rocket", "address": []string{"172.29.233.1/30", "fdfe:7261:676e:6172::1/126"}, "mtu": 1400, "stack": "gvisor", "auto_route": true, "strict_route": true, "route_exclude_address": loopback}},
+		"log": object{"level": "info", "timestamp": false},
+		"dns": dns,
+		// Only IPv4 is assigned to the adapter. With no IPv6 address there is no
+		// IPv6 default route, so apps get "network unreachable" at once and fall
+		// back to IPv4 instead of stalling on an IPv6 connection the tunnel
+		// cannot carry. MTU 1368 leaves room for SSH/KCP headers inside the DNS
+		// tunnel without fragmenting every packet.
+		"inbounds":  []object{{"type": "tun", "interface_name": "Ragnar-Rocket", "address": []string{"172.29.233.1/30"}, "mtu": 1368, "stack": "gvisor", "auto_route": true, "strict_route": true, "route_exclude_address": loopback}},
 		"outbounds": []object{rocket, {"tag": "transport", "type": "direct"}},
 		"route":     object{"auto_detect_interface": true, "find_process": true, "default_domain_resolver": "tunneled", "rules": rules, "final": "rocket"},
 	})

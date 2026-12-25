@@ -87,6 +87,11 @@ type session struct {
 	woken            atomic.Bool
 	up, down, active atomic.Int64
 	hostKey          atomic.Value
+	rateMu           sync.Mutex
+	rateBps          int64
+	rateAt           time.Time
+	rateBytes        int64
+	failUntil        atomic.Int64
 }
 
 // wake lets a standby session begin its first connection attempt.
@@ -99,12 +104,70 @@ func (s *session) wake() bool {
 }
 
 // noteFailure wakes the health monitor early when a stream could not be
-// dialed through this session.
+// dialed through this session, and makes the scheduler avoid the lane for a
+// short while so new streams do not keep falling into it.
 func (s *session) noteFailure() {
+	s.failUntil.Store(time.Now().Add(5 * time.Second).UnixNano())
 	select {
 	case s.nudge <- struct{}{}:
 	default:
 	}
+}
+
+// sampleRate updates and returns the session's recent throughput (bytes per
+// second) as an exponentially weighted average of the bytes carried since the
+// previous sample. It is called by Stats and when a new stream is placed, so
+// it stays fresh without a per-session timer.
+func (s *session) sampleRate(now time.Time) int64 {
+	total := s.up.Load() + s.down.Load()
+	s.rateMu.Lock()
+	defer s.rateMu.Unlock()
+	if s.rateAt.IsZero() {
+		s.rateAt, s.rateBytes = now, total
+		return 0
+	}
+	elapsed := now.Sub(s.rateAt).Seconds()
+	if elapsed < 0.1 {
+		return s.rateBps
+	}
+	instant := int64(float64(total-s.rateBytes) / elapsed)
+	if instant < 0 {
+		instant = 0
+	}
+	if s.rateBps == 0 {
+		s.rateBps = instant
+	} else {
+		s.rateBps = (s.rateBps + instant) / 2
+	}
+	s.rateAt, s.rateBytes = now, total
+	return s.rateBps
+}
+
+// busy reports whether the lane is moving real traffic right now. Health and
+// auto-ping probes are skipped while it is: a probe competes for the same DNS
+// resolver queue and a busy lane is alive by definition.
+func (s *session) busy(now time.Time) bool {
+	return s.sampleRate(now) >= 80*1024
+}
+
+// latency returns the last measured round trip in milliseconds (0 unknown,
+// negative when the probe failed).
+func (s *session) latency() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pingMs == nil {
+		return 0
+	}
+	return *s.pingMs
+}
+
+// stall is the scheduler's extra penalty for a lane that recently failed a
+// dial or timed out a probe.
+func (s *session) stall() int64 {
+	if time.Now().UnixNano() < s.failUntil.Load() {
+		return 1
+	}
+	return 0
 }
 
 // learnedHostKey is the SSH key the current generation was given, kept on the
@@ -139,7 +202,9 @@ type LaneStats struct {
 func (r *Run) Stats() Stats {
 	st := Stats{UDPEnabled: r.UDPEnabled(), AutoPing: r.autoPing.Load(), Lanes: make([]LaneStats, 0, len(r.lanes))}
 	st.Running = r.ctx.Err() == nil
+	now := time.Now()
 	for _, s := range r.lanes {
+		s.sampleRate(now)
 		s.mu.Lock()
 		l := LaneStats{ID: s.id, Resolver: s.resolver, State: s.state, Up: s.up.Load(), Down: s.down.Load(), Active: s.active.Load(), HostKey: s.learnedHostKey()}
 		if s.pingMs != nil {
@@ -169,11 +234,20 @@ func (r *Run) Stats() Stats {
 // as parallel streams arrive, up to the configured count.
 func (r *Run) liveLanes() []aggregate.Lane {
 	r.ensureWidth()
+	now := time.Now()
 	live := make([]aggregate.Lane, 0, len(r.lanes))
 	for _, s := range r.lanes {
 		s.mu.Lock()
 		if s.current != nil {
-			live = append(live, aggregate.Lane{Dial: s.current, Load: func() int { return int(s.active.Load()) }, Failed: s.noteFailure})
+			live = append(live, aggregate.Lane{
+				Dial:    s.current,
+				Load:    func() int { return int(s.active.Load()) },
+				Rate:    func() int64 { return s.sampleRate(time.Now()) },
+				Latency: s.latency,
+				Stall:   s.stall,
+				Failed:  s.noteFailure,
+			})
+			s.sampleRate(now)
 		}
 		s.mu.Unlock()
 	}
@@ -425,9 +499,15 @@ func (s *session) monitor(r *Run, lane *laneRun) {
 			// waiting for the next scheduled tick.
 			measure = false
 		case <-health.C:
+			// While the lane is moving traffic, the traffic itself proves it is
+			// alive. A separate probe would only queue behind it on the resolver.
+			if s.busy(time.Now()) {
+				failures = 0
+				continue
+			}
 			measure = false
 		case <-auto.C:
-			if !r.autoPing.Load() {
+			if !r.autoPing.Load() || s.busy(time.Now()) {
 				continue
 			}
 		case <-s.manual:
@@ -441,7 +521,15 @@ func (s *session) monitor(r *Run, lane *laneRun) {
 		if check == nil {
 			continue
 		}
+		before := s.up.Load() + s.down.Load()
 		ms, err := timedProbe(lane.ctx, 8*time.Second, check)
+		if err != nil && !measure && s.up.Load()+s.down.Load() > before {
+			// The lane started carrying data while the probe was in flight; a
+			// slow DNS tunnel is then expected to delay the probe. Count the
+			// lane as alive instead of tearing down a working connection.
+			err = nil
+			ms = 1
+		}
 		if measure {
 			s.mu.Lock()
 			s.pingMs = &ms

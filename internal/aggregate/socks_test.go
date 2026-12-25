@@ -119,3 +119,72 @@ func TestRankLeastLoaded(t *testing.T) {
 		t.Fatalf("rank order with rotation = %v", got)
 	}
 }
+
+// A lane carrying a bulk stream whose probe has ballooned to seconds must not
+// be picked again while healthier siblings with the same stream count exist.
+func TestRankPenalisesCongestedLane(t *testing.T) {
+	lanes := []Lane{
+		{Load: func() int { return 1 }, Rate: func() int64 { return 360 * 1024 }, Latency: func() int64 { return 5870 }},
+		{Load: func() int { return 1 }, Rate: func() int64 { return 0 }, Latency: func() int64 { return 250 }},
+		{Load: func() int { return 1 }, Rate: func() int64 { return 0 }, Latency: func() int64 { return 98 }},
+		{Load: func() int { return 1 }, Rate: func() int64 { return 0 }, Latency: func() int64 { return -1 }},
+		{Load: func() int { return 0 }, Rate: func() int64 { return 0 }, Latency: func() int64 { return 0 }},
+	}
+	identify := func(lane Lane) string {
+		switch {
+		case lane.Load() == 0:
+			return "idle"
+		case lane.Rate() > 0:
+			return "congested"
+		case lane.Latency() == 98:
+			return "healthy"
+		case lane.Latency() == 250:
+			return "slow"
+		case lane.Latency() < 0:
+			return "stalled"
+		}
+		return "unknown"
+	}
+	got := make([]string, 0, len(lanes))
+	for _, lane := range rank(lanes, 0) {
+		got = append(got, identify(lane))
+	}
+	want := []string{"idle", "healthy", "slow", "congested", "stalled"}
+	// The congested 5870 ms lane with 360 KB/s ranks behind the healthy and
+	// slow lanes of the same load; the failed-probe lane ranks last.
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("rank order = %v, want %v", got, want)
+		}
+	}
+}
+
+// Lanes with a recent dial failure or stall move behind healthy lanes of the
+// same stream count, and a busy lane with a lower RTT beats a slow idle one.
+func TestRankStallAndRate(t *testing.T) {
+	load := func(n int) func() int { return func() int { return n } }
+	rtt := func(ms int64) func() int64 { return func() int64 { return ms } }
+	lanes := []Lane{
+		{Load: load(0), Latency: rtt(120), Stall: func() int64 { return 1 }},
+		{Load: load(1), Latency: rtt(120)},
+		{Load: load(1), Latency: rtt(120)},
+	}
+	first := rank(lanes, 0)
+	if first[0].Load() == 0 {
+		t.Fatal("a stalled lane with one dial failure was picked first")
+	}
+	if first[len(first)-1].Load() != 0 {
+		t.Fatal("stalled lane should rank last against healthy siblings")
+	}
+	busy := []Lane{
+		{Load: load(1), Rate: func() int64 { return 2 * 1024 * 1024 }, Latency: rtt(120)},
+		{Load: load(1), Rate: func() int64 { return 0 }, Latency: rtt(180)},
+	}
+	if rank(busy, 0)[0].Rate() != 0 {
+		t.Fatal("2 MB/s lane should rank behind an idle lane with similar RTT")
+	}
+	fresh := []Lane{{Load: load(1), Latency: rtt(0)}, {Load: load(1), Latency: rtt(5870)}}
+	if rank(fresh, 0)[0].Latency() != 0 {
+		t.Fatal("unmeasured lane should beat a 5.8 s lane")
+	}
+}

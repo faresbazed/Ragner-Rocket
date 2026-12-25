@@ -32,12 +32,19 @@ type Stats struct {
 
 // Lane is one usable session and what the distributor needs to choose it.
 // Load reports the number of streams active on the session right now (nil
-// means unknown); Failed is told when a dial attempt on this lane fails or
-// times out, so the owner can probe it without waiting for the next tick.
+// means unknown); Rate is the recent throughput in bytes per second (nil
+// means unknown); Latency is the last round-trip measurement in
+// milliseconds: 0 when not measured yet, negative when the probe failed.
+// Stall is an optional extra penalty (recent dial failures or stalls).
+// Failed is told when a dial attempt on this lane fails or times out, so the
+// owner can probe it without waiting for the next tick.
 type Lane struct {
-	Dial   Dial
-	Load   func() int
-	Failed func()
+	Dial    Dial
+	Load    func() int
+	Rate    func() int64
+	Latency func() int64
+	Stall   func() int64
+	Failed  func()
 }
 
 // hedgeDelay is how long the first session gets to answer before the next
@@ -191,25 +198,59 @@ func (s *Server) handle(ctx context.Context, c net.Conn, lanes []Lane, target st
 	<-done
 }
 
-// rank orders the lanes for one stream: least loaded first, with the rotating
-// start index breaking ties. A session carrying a large transfer stops being
-// picked for every new stream while its siblings sit empty.
+// laneScore estimates how much a new stream would suffer on this lane. Active
+// streams dominate, so short-lived flows still spread across online sessions.
+// Within the same stream count, a lane carrying bulk traffic, a slow or
+// failed last probe, or a recent dial failure ranks behind its siblings:
+// adding flows to a congested lane deepens the queue for every stream on it.
+func laneScore(l Lane) int64 {
+	const unit = int64(1_000_000)
+	load := 0
+	if l.Load != nil {
+		load = l.Load()
+	}
+	score := int64(load) * unit
+	if l.Rate != nil {
+		if rate := l.Rate(); rate > 0 {
+			// 1 MB/s of recent traffic costs as much as two extra streams.
+			score += min(2*unit, (rate/1024)*unit/1024)
+		}
+	}
+	if l.Latency != nil {
+		switch rtt := l.Latency(); {
+		case rtt < 0:
+			// The last probe timed out: prefer a healthy lane even if it is
+			// carrying one more stream.
+			score += 3 * unit
+		case rtt > 0:
+			// 100 ms costs one stream-equivalent, 200 ms and above two.
+			score += min(2*unit, rtt*unit/100)
+		}
+	}
+	if l.Stall != nil {
+		score += l.Stall() * 2 * unit
+	}
+	return score
+}
+
+// rank orders the lanes for one stream: least congested first by laneScore,
+// with the rotating start index breaking ties.
 func rank(lanes []Lane, start int) []Lane {
 	ordered := make([]Lane, 0, len(lanes))
 	used := make([]bool, len(lanes))
+	scores := make([]int64, len(lanes))
+	for i := range lanes {
+		scores[i] = laneScore(lanes[i])
+	}
 	for len(ordered) < len(lanes) {
-		best, bestLoad := -1, 0
+		best, bestScore := -1, int64(0)
 		for i := range lanes {
 			j := (start + i) % len(lanes)
 			if used[j] {
 				continue
 			}
-			load := 0
-			if lanes[j].Load != nil {
-				load = lanes[j].Load()
-			}
-			if best < 0 || load < bestLoad {
-				best, bestLoad = j, load
+			if best < 0 || scores[j] < bestScore {
+				best, bestScore = j, scores[j]
 			}
 		}
 		used[best] = true
@@ -297,8 +338,19 @@ func (w counter) Write(b []byte) (int, error) {
 	w.n.Add(int64(n))
 	return n, err
 }
+
+// relay copies bytes in 96 KiB chunks, large enough for a high-bandwidth
+// tunnel with a long round trip while staying far below what one bulk stream
+// would use to monopolise a DNS lane (the buffer is reused from a pool).
+var relayBuffers = sync.Pool{New: func() any {
+	b := make([]byte, 96*1024)
+	return &b
+}}
+
 func relay(dst, src net.Conn, n *atomic.Int64) {
-	_, err := io.Copy(counter{dst, n}, src)
+	buf := relayBuffers.Get().(*[]byte)
+	_, err := io.CopyBuffer(counter{dst, n}, src, *buf)
+	relayBuffers.Put(buf)
 	if cw, ok := dst.(interface{ CloseWrite() error }); ok && err == nil && cw.CloseWrite() == nil {
 		return
 	}

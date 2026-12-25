@@ -50,6 +50,8 @@ func TestLoopbackStaysLocal(t *testing.T) {
 		Inbounds []struct {
 			Type                string   `json:"type"`
 			InterfaceName       string   `json:"interface_name"`
+			Address             []string `json:"address"`
+			Mtu                 int      `json:"mtu"`
 			AutoRoute           bool     `json:"auto_route"`
 			StrictRoute         bool     `json:"strict_route"`
 			RouteExcludeAddress []string `json:"route_exclude_address"`
@@ -66,6 +68,14 @@ func TestLoopbackStaysLocal(t *testing.T) {
 	}
 	if excl := got.Inbounds[0].RouteExcludeAddress; len(excl) != 2 || excl[0] != "127.0.0.0/8" || excl[1] != "::1/128" {
 		t.Fatalf("loopback must be excluded from TUN routes, got %v", excl)
+	}
+	// IPv4 only: without an IPv6 address the adapter has no IPv6 route, so
+	// apps fail IPv6 instantly and fall back to IPv4 instead of stalling.
+	if addr := got.Inbounds[0].Address; len(addr) != 1 || addr[0] != "172.29.233.1/30" {
+		t.Fatalf("TUN address must be IPv4 only, got %v", addr)
+	}
+	if m := got.Inbounds[0].Mtu; m != 1368 {
+		t.Fatalf("TUN MTU = %d, want 1368", m)
 	}
 	if len(got.Route.Rules) == 0 {
 		t.Fatal("missing route rules")

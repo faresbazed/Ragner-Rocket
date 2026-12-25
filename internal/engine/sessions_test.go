@@ -177,6 +177,72 @@ func TestSessionPingAndHealth(t *testing.T) {
 	})
 }
 
+// Auto-ping and health probes must not compete with active traffic: while a
+// lane is moving real bytes, neither timer sends a probe through it.
+func TestBusyLaneSkipsProbes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &Run{scope: newScope(t.Context())}
+		defer r.Close()
+		slot := &session{id: 1, manual: make(chan struct{}, 1)}
+		slot.publish("online", aggregate.Direct, nil)
+		r.lanes = []*session{slot}
+		var health, ping atomic.Int32
+		lane := &laneRun{scope: newScope(r.ctx),
+			health: func(context.Context) error { health.Add(1); return nil },
+			ping:   func(context.Context) error { ping.Add(1); return nil },
+		}
+		r.wg.Go(func() { slot.monitor(r, lane); lane.Close(); slot.publish("reconnecting", nil, nil) })
+		r.SetAutoPing(true)
+		synctest.Wait()
+		if n := ping.Load(); n != 1 {
+			t.Fatalf("manual auto-ping on enable = %d, want 1", n)
+		}
+		// Put the lane at roughly 200 KB/s, which halves to 100 KB/s on the
+		// next sample, so both probe timers see it as busy.
+		slot.sampleRate(time.Now())
+		time.Sleep(500 * time.Millisecond)
+		slot.up.Add(100 * 1024)
+		if rate := slot.sampleRate(time.Now()); rate < 80*1024 {
+			t.Fatalf("test lane rate = %d, want busy", rate)
+		}
+		time.Sleep(16 * time.Second)
+		synctest.Wait()
+		if n := ping.Load(); n != 1 {
+			t.Fatalf("auto-ping probed a busy lane: %d", n)
+		}
+		if n := health.Load(); n != 0 {
+			t.Fatalf("health check probed a busy lane: %d", n)
+		}
+		if st := r.Stats(); st.Online != 1 {
+			t.Fatalf("busy lane left the pool: %+v", st)
+		}
+	})
+}
+
+// A probe that times out while the lane is still delivering bytes is a slow
+// DNS tunnel, not a dead session: the lane must stay online.
+func TestSlowProbeWhileTrafficMovesKeepsLane(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &Run{scope: newScope(t.Context())}
+		defer r.Close()
+		slot := &session{id: 1}
+		slot.publish("online", aggregate.Direct, nil)
+		r.lanes = []*session{slot}
+		lane := &laneRun{scope: newScope(r.ctx), health: func(ctx context.Context) error {
+			slot.up.Add(1)
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		r.wg.Go(func() { slot.monitor(r, lane); lane.Close(); slot.publish("reconnecting", nil, nil) })
+		synctest.Wait()
+		time.Sleep(41 * time.Second)
+		synctest.Wait()
+		if st := r.Stats(); st.Online != 1 {
+			t.Fatalf("lane was retired while bytes were moving: %+v", st)
+		}
+	})
+}
+
 func TestPartialStartupAndStop(t *testing.T) {
 	f := newSSHLaneServer(t)
 	f.reject.Store(1) // The first session fails; the next configured session takes over.

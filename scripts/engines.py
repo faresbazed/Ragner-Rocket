@@ -4,10 +4,15 @@
 import argparse
 import hashlib
 import io
+import os
 from pathlib import Path
+import subprocess
+import tarfile
 import tempfile
 import urllib.request
 import zipfile
+
+from dnstt_patch import apply as patch_dnstt
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'internal/desktop/bundle/engines.zip'
@@ -20,9 +25,6 @@ INPUTS = [
     (GH + 'XTLS/Xray-core/releases/download/v26.12.22/Xray-windows-64.zip',
      'Xray-windows-64.zip', '911102b2e68f91e38c44a54081657c25c586a1f4119a809b68e24c2e382a369d',
      {'xray.exe': 'xray.exe', 'LICENSE': 'LICENSE-Xray.txt'}),
-    (GH + 'net2share/dnstt/releases/download/v1.20260501.0/dnstt-client-windows-amd64.exe',
-     'dnstt-client-windows-amd64.exe', '7ab2852e30edd1af547d8b8af14ef65863ad677255fc1cc54351b7e25881c4d6',
-     {None: 'dnstt-client.exe'}),
     (RAW + 'net2share/dnstt/v1.20260501.0/COPYING', 'dnstt-COPYING',
      'a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499',
      {None: 'LICENSE-dnstt.txt'}),
@@ -43,6 +45,31 @@ INPUTS = [
      '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986',
      {None: 'GPL-3.0.txt'}),
 ]
+
+# dnstt-client is built from the pinned source with the Ragnar Turbo client
+# patch (scripts/dnstt_patch.py): adaptive KCP window up to 512 packets, the
+# panel server's no-delay/ACK settings and larger smux buffers.
+DNSTT_SOURCE_URL = 'https://codeload.github.com/net2share/dnstt/tar.gz/refs/tags/v1.20260501.0'
+DNSTT_SOURCE_SHA = '47be954e5310ef4b74314da052c45f2b5957d4229102afd6e3e75df06e7d7fe5'
+
+
+def patched_dnstt(cache):
+    raw = verified(DNSTT_SOURCE_URL, cache / 'dnstt-source.tar.gz', DNSTT_SOURCE_SHA)
+    output = cache / 'dnstt-client-turbo-windows-amd64.exe'
+    with tempfile.TemporaryDirectory(dir=cache.parent) as tmp:
+        source = Path(tmp) / 'dnstt'
+        source.mkdir()
+        with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as archive:
+            archive.extractall(source, filter='data')
+        tree = next(source.iterdir())
+        patch_dnstt(tree)
+        env = dict(os.environ, GOOS='windows', GOARCH='amd64', CGO_ENABLED='0', GOWORK='off')
+        subprocess.run(['go', 'build', '-trimpath', '-buildvcs=false', '-ldflags=-s -w',
+                        '-o', str(output), './dnstt-client'], cwd=tree, env=env, check=True)
+    data = output.read_bytes()
+    if not data.startswith(b'MZ'):
+        raise SystemExit('Invalid executable: dnstt-client.exe')
+    return data
 
 
 def verified(url, cache_path, expected):
@@ -82,6 +109,7 @@ def package(cache):
                     with zipfile.ZipFile(io.BytesIO(raw)) as source:
                         for member, target in targets.items():
                             add(target, source.read(member))
+            add('dnstt-client.exe', patched_dnstt(cache))
             add('ENGINE-SOURCES.txt', (ROOT / 'docs/engines.md').read_text(encoding='utf-8').encode())
         archive.replace(OUT)
     print('Created', OUT, OUT.stat().st_size, 'bytes')

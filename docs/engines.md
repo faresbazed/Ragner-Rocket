@@ -5,9 +5,17 @@ Ragnar-Rocket invokes these unmodified Windows x64 programs in separate processe
 | Component | Source and build files | License |
 | --- | --- | --- |
 | Xray-core v26.12.22 | https://github.com/XTLS/Xray-core/tree/v26.12.22 | Mozilla Public License 2.0 |
-| DNSTT client v1.20260501.0 | https://github.com/net2share/dnstt/tree/v1.20260501.0 | CC0 1.0 |
+| DNSTT client v1.20260501.0 + Ragnar Turbo client patch | https://github.com/net2share/dnstt/tree/v1.20260501.0, patched by `scripts/dnstt_patch.py` and built from source by `scripts/engines.py` (Windows) and `scripts/android_engines.py` (Android) | CC0 1.0 |
 | Slipstream client v0.1.1 | https://github.com/Mygod/slipstream-rust/tree/v0.1.1 (including its pinned picoquic submodule) | Apache 2.0 |
 | sing-box v1.12.14 | https://github.com/SagerNet/sing-box/tree/v1.12.14 | GPL v3 or later; see LICENSE-sing-box.txt and GPL-3.0.txt |
+
+The DNSTT client is not the unmodified upstream binary. It carries the Ragnar Turbo
+client patch (CC0 source, see `scripts/dnstt_patch.py`): 1024-packet turbotunnel
+queues, the panel Turbo server's KCP no-delay settings (`SetNoDelay(1, 10, 2, 1)`,
+immediate ACKs and writes), an adaptive KCP window from 64 to 512 packets driven by
+the connection's smoothed RTT, 2 MB smux streams in an 8 MB session and 64 DoH
+senders. The stock client's 64-packet window capped every SlowDNS lane at 64 packets
+in flight per round trip against the server's 2048-packet Turbo window.
 
 The pinned Windows sing-box already embeds the Wintun x64 library and its driver (see the [Wintun distribution and license](https://www.wintun.net/builds/wintun-0.14.1.zip)). The bundle includes LICENSE-Wintun.txt; no separate DLL download is needed at runtime.
 

@@ -126,9 +126,12 @@ public final class RocketService extends VpnService {
                 synchronized (RocketService.class) { if (c.cancelled) return; }
                 // Excluding this UID also keeps Xray and the DNS helpers on the
                 // underlying network when the default routes enter the VPN.
-                Builder builder = new Builder().setSession("Ragnar-Rocket").setMtu(1400)
-                    .addAddress("172.29.233.1", 30).addAddress("fdfe:7261:676e:6172::1", 126)
-                    .addRoute("0.0.0.0", 0).addRoute("::", 0).addDnsServer("198.19.0.1")
+                // IPv4 only, MTU 1368: no IPv6 route means apps that try IPv6
+                // fail at once and fall back to IPv4 instead of stalling on a
+                // DNS tunnel that cannot carry IPv6.
+                Builder builder = new Builder().setSession("Ragnar-Rocket").setMtu(1368)
+                    .addAddress("172.29.233.1", 30)
+                    .addRoute("0.0.0.0", 0).addDnsServer("198.19.0.1")
                     .addDisallowedApplication(getPackageName());
                 if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false);
                 try (ParcelFileDescriptor device = builder.establish()) {
