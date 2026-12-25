@@ -1524,6 +1524,14 @@ main {
 .group .row.stack .hint {
   margin-top: 2px;
 }
+#dnsFields .hint {
+  margin: 10px 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--well);
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
 .groupNote {
   margin: 0;
   padding: 14px;
@@ -1593,8 +1601,41 @@ main {
   background: var(--panel);
   border: 1px solid #1f3050;
   border-radius: 16px;
-  margin: 4px 0 16px;
+  margin: 4px 0 8px;
   overflow: hidden;
+}
+.quickActions .linkRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 52px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  text-align: left;
+  font-weight: 500;
+  min-width: 0;
+}
+.quickActions .linkRow .rowLabel {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 14px;
+  color: var(--text);
+}
+.quickActions .linkRow > svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: #5f7ca6;
+}
+.quickActions .linkRow .rowValue {
+  flex: 0 1 auto;
+  max-width: 58%;
 }
 .quickActions .linkRow + .linkRow {
   border-top: 1px solid #1c2c48;
@@ -2025,7 +2066,7 @@ details.advanced summary span {
   max-height: 92vh;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 14px 20px 22px;
+  padding: 14px 20px calc(26px + env(safe-area-inset-bottom, 0px));
   -webkit-overflow-scrolling: touch;
 }
 #editorDialog #udpHint {
@@ -2057,16 +2098,51 @@ details.advanced summary span {
     height: 100dvh;
     max-height: 100vh;
     max-height: 100dvh;
-    padding: 12px 12px 28px;
+    padding: 12px 12px calc(30px + env(safe-area-inset-bottom, 0px));
   }
   .configRow {
-    padding-left: 10px;
-  }
-  .rowActions .icon {
-    width: 32px;
-    height: 32px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    padding: 10px 10px 8px;
   }
   .configMain {
+    width: 100%;
     gap: 6px;
+    padding: 2px 0;
+  }
+  .configText strong {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-overflow: clip;
+  }
+  .rowActions {
+    justify-content: flex-end;
+    gap: 8px;
+    border-top: 1px solid #1c2c48;
+    padding-top: 6px;
+  }
+  .rowActions .icon {
+    width: 40px;
+    height: 40px;
+  }
+  .configsHead {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+  .configsHead .sectionLabel {
+    margin: 0 0 2px;
+  }
+  .configsTitle {
+    margin: 0 0 10px;
+    font-size: 19px;
+  }
+  #dnsFields .hint {
+    margin: 10px 10px;
+  }
+  .quickActions .linkRow {
+    padding-left: 14px;
+    padding-right: 14px;
   }
 }

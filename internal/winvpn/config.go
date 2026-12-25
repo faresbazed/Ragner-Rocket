@@ -73,9 +73,15 @@ func settings(executable, dir string, socksPort int, mode, resolver string, allo
 	for i, path := range programs {
 		programs[i] = "(?i)^" + regexp.QuoteMeta(path) + "$"
 	}
-	// The direct rule must precede DNS interception: a transport can itself
+	// Loopback never enters the tunnel: the dashboard's control API, the
+	// internal SOCKS5 bridge and other local services live on 127.0.0.1/::1.
+	// Windows strict_route (WFP filters plus default routes) otherwise breaks
+	// connections to localhost as soon as the TUN adapter comes up.
+	loopback := []string{"127.0.0.0/8", "::1/128"}
+	// The direct rules must precede DNS interception: a transport can itself
 	// send tunnel packets to a recursive resolver on UDP port 53.
 	rules := []object{
+		{"ip_cidr": loopback, "action": "route", "outbound": "transport"},
 		{"process_path_regex": programs, "action": "route", "outbound": "transport"},
 		// Reject DoT and DoQ even within the virtual DNS range. Match port
 		// and destination separately so hardcoded resolvers also use DoH.
@@ -108,7 +114,7 @@ func settings(executable, dir string, socksPort int, mode, resolver string, allo
 	return json.Marshal(object{
 		"log":       object{"level": "info", "timestamp": false},
 		"dns":       dns,
-		"inbounds":  []object{{"type": "tun", "interface_name": "Ragnar-Rocket", "address": []string{"172.29.233.1/30", "fdfe:7261:676e:6172::1/126"}, "mtu": 1400, "stack": "gvisor", "auto_route": true, "strict_route": true}},
+		"inbounds":  []object{{"type": "tun", "interface_name": "Ragnar-Rocket", "address": []string{"172.29.233.1/30", "fdfe:7261:676e:6172::1/126"}, "mtu": 1400, "stack": "gvisor", "auto_route": true, "strict_route": true, "route_exclude_address": loopback}},
 		"outbounds": []object{rocket, {"tag": "transport", "type": "direct"}},
 		"route":     object{"auto_detect_interface": true, "find_process": true, "default_domain_resolver": "tunneled", "rules": rules, "final": "rocket"},
 	})
