@@ -39,7 +39,7 @@ INPUTS = [
     ('https://www.wintun.net/builds/wintun-0.14.1.zip', 'wintun-0.14.1.zip',
      '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51',
      {'wintun/LICENSE.txt': 'LICENSE-Wintun.txt'}),
-    ('https://www.gnu.org/licenses/gpl-3.0.txt', 'vpn-gpl-3.0.txt',
+    ('https://raw.githubusercontent.com/coreutils/coreutils/master/COPYING', 'vpn-gpl-3.0.txt',
      '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986',
      {None: 'GPL-3.0.txt'}),
 ]

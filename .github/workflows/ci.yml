@@ -17,7 +17,7 @@ concurrency:
 jobs:
   linux:
     name: Linux (Go, dashboard UI)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -92,7 +92,7 @@ jobs:
 
   changes:
     name: Detect Android-affecting changes
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       android: ${{ steps.diff.outputs.android }}
@@ -133,7 +133,7 @@ jobs:
     name: Android APK (debug-signed, no repository keystore)
     needs: changes
     if: needs.changes.outputs.android == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
