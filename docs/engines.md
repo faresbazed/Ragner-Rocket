@@ -15,7 +15,8 @@ queues, the panel Turbo server's KCP no-delay settings (`SetNoDelay(1, 10, 2, 1)
 immediate ACKs and writes), an adaptive KCP window from 64 to 512 packets driven by
 the connection's smoothed RTT, 2 MB smux streams in an 8 MB session and 64 DoH
 senders. The stock client's 64-packet window capped every SlowDNS lane at 64 packets
-in flight per round trip against the server's 2048-packet Turbo window.
+in flight per round trip against the server's Turbo window (2048 default,
+8000 on the live VPS, configurable with -kcp-window).
 
 The pinned Windows sing-box already embeds the Wintun x64 library and its driver (see the [Wintun distribution and license](https://www.wintun.net/builds/wintun-0.14.1.zip)). The bundle includes LICENSE-Wintun.txt; no separate DLL download is needed at runtime.
 

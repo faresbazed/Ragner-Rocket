@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Apply the Ragnar Turbo client tuning to upstream dnstt-client source.
 
-The Ragnar-Panel SlowDNS server runs a patched "Turbo" dnstt-server: KCP
-window 2048, aggressive no-delay, immediate ACKs, 4 MB smux streams and a
-16 MB smux session. The stock dnstt-client built from the same upstream
+The Ragnar-Panel SlowDNS server runs a patched "Turbo" dnstt-server: large
+KCP window (2048 default, -kcp-window 8000 on the live VPS), aggressive
+no-delay, immediate ACKs and large smux buffers. The stock dnstt-client built from the same upstream
 release still advertises a KCP window of 64 packets and 128-packet queues,
 so every SlowDNS lane is capped at 64 packets in flight per round trip. On
 a 150 ms resolver that is roughly 40-80 KB/s per lane no matter how fast
