@@ -153,8 +153,18 @@ jobs:
       # SDK repository no longer has, which fails the job before it starts.
       - name: Install Android SDK platform, build-tools and NDK r28c
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+          set -euo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          sdkmanager="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)"
+          if [ -z "$sdkmanager" ]; then
+            echo "no sdkmanager under $ANDROID_HOME" >&2
+            ls -R "$ANDROID_HOME" | head -50 >&2
+            exit 1
+          fi
+          echo "using $sdkmanager"
+          yes | "$sdkmanager" --licenses >/dev/null || true
+          "$sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
 
       - name: Stage pinned Android engine binaries
         env:
