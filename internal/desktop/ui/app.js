@@ -65,7 +65,7 @@ const PROFILE_KEYS = [
   'proxy', 'proto', 'serverHost', 'serverPort', 'uuid', 'method', 'encryption', 'network', 'path',
   'hostHeader', 'authority', 'security', 'alpn', 'fp', 'flow', 'serviceName', 'xhttpMode', 'multi',
   'headerType', 'seed', 'extra', 'vmessSecurity', 'pbk', 'sid', 'spx', 'verifyName', 'mux', 'allowInsecure',
-  'tfo', 'udpRelay', 'ech', 'http2', 'fragment', 'earlyData',
+  'tfo', 'udpRelay', 'ech', 'http2', 'fragment', 'earlyData', 'bond',
 ];
 
 const protocolLabels = {
@@ -300,7 +300,7 @@ function emptyProfile() {
   Object.assign(p, {
     name: '', mode: 'xray', port: 0, sessions: DEFAULT_SESSIONS, autoPing: false,
     sshPort: 22, serverPort: 0, mux: true, udpRelay: 'on', fragment: 'off', tfo: false,
-    multi: false, allowInsecure: false, http2: false, earlyData: 0,
+    multi: false, allowInsecure: false, http2: false, earlyData: 0, bond: false,
   });
   return p;
 }
@@ -553,15 +553,23 @@ function renderSummary() {
   if (slowdnsXray) $('mux').checked = false;
   $('muxHint').hidden = !slowdnsXray;
   const resolverCount = String($('resolver').value || '').split(/[,\n\r]+/).map((s) => s.trim()).filter(Boolean).length;
+  const bondOn = slowdns && $('bond').checked;
+  $('bondRow').hidden = !slowdns;
   $('resolverHint').textContent = slowdns
     ? resolverCount <= 1
-      ? 'SlowDNS also accepts HTTPS resolver URLs. One resolver carries every session: add more resolvers (comma- or newline-separated) to run more lanes in parallel.'
-      : 'SlowDNS stripes queries across your resolvers inside each session; sessions share them. SlowDNS also accepts HTTPS resolver URLs.'
+      ? 'SlowDNS also accepts HTTPS resolver URLs. One resolver carries every session: add a second resolver (comma- or newline-separated) to run more paths in parallel.'
+      : bondOn
+        ? 'Two IPs from the same carrier usually share one limit, so pick different providers. 1.1.1.1 is typically slower than your carrier DNS or 8.8.8.8. SlowDNS also accepts HTTPS resolver URLs.'
+        : 'SlowDNS stripes queries across your resolvers inside each session; sessions share them. Two IPs from the same carrier usually share one limit; 1.1.1.1 is typically slower than carrier DNS or 8.8.8.8.'
     : 'Separate resolvers with commas or new lines to rotate them across sessions.';
+  $('bondHintRow').hidden = !(slowdns && bondOn && resolverCount < 2);
+  $('bondHint').textContent = 'Bonding needs at least two independent resolvers: add a second one (comma- or newline-separated), or turn bonding off to keep the plain pooled path.';
   $('sessionsHint').textContent = slowdns
-    ? resolverCount <= 1
-      ? 'SlowDNS on one resolver: 2–4 sessions is usually fastest; each extra session shares the same resolver queue.'
-      : 'SlowDNS stripes queries across your resolvers. Extra sessions share each resolver queue.'
+    ? bondOn
+      ? 'Every bonded session already uses all resolvers: 1–2 sessions is usually enough.'
+      : resolverCount <= 1
+        ? 'SlowDNS on one resolver: 2–4 sessions is usually fastest; each extra session shares the same resolver queue.'
+        : 'SlowDNS stripes queries across your resolvers. Extra sessions share each resolver queue.'
     : 'One session carries the first connection; more join as parallel streams need them, up to this limit.';
   updateHints();
 }
@@ -904,6 +912,7 @@ function buildProfile() {
       p.resolver = $('resolver').value.trim();
       p.pubkey = draft.dnsTunnel === 'slowdns' ? $('pubkey').value.trim() : '';
       p.cert = draft.dnsTunnel === 'slipstream' ? $('cert').value.trim() : '';
+      p.bond = draft.dnsTunnel === 'slowdns' && $('bond').checked;
     }
   } else {
     p.host = $('host').value.trim();
@@ -921,6 +930,7 @@ function buildProfile() {
       p.resolver = $('resolver').value.trim();
       p.pubkey = draft.dnsTunnel === 'slowdns' ? $('pubkey').value.trim() : '';
       p.cert = draft.dnsTunnel === 'slipstream' ? $('cert').value.trim() : '';
+      p.bond = draft.dnsTunnel === 'slowdns' && $('bond').checked;
     }
     if (draft.dnsTunnel === 'slowdns') p.host = '';
   }
@@ -1538,6 +1548,36 @@ function laneRow(id) {
   laneRows.set(id, row);
   return row;
 }
+// Per-resolver stats under a bonded lane: state, round trip, throughput
+// and the active share of each independent DNS path.
+function renderBondLanes(row, lane) {
+  const holder = row.querySelector('.bondLanes');
+  if (!holder) return;
+  holder.replaceChildren();
+  for (const bond of lane.bond || []) {
+    const chip = document.createElement('span');
+    chip.className = 'bondChip';
+    chip.dataset.state = bond.state || 'idle';
+    chip.innerHTML = '';
+    const label = document.createElement('strong');
+    label.textContent = bond.label || '';
+    const detail = document.createElement('span');
+    detail.className = 'bondState';
+    detail.textContent = bond.state || 'idle';
+    chip.append(label, detail);
+    const parts = [];
+    if (bond.rttMs > 0) parts.push(`${bond.rttMs} ms`);
+    if (bond.ackBps > 0) parts.push(formatRate(bond.ackBps).join(' '));
+    if (bond.share > 0) parts.push(`${Math.round(bond.share * 100)}%`);
+    if (parts.length) {
+      const text = document.createElement('span');
+      text.textContent = parts.join(' · ');
+      chip.append(text);
+    }
+    holder.append(chip);
+  }
+}
+
 function renderLanes(s, online, speed) {
   const stats = s.stats;
   $('sessionStatus').hidden = $('lanes').hidden = $('onlineControls').hidden = !online;
@@ -1556,6 +1596,7 @@ function renderLanes(s, online, speed) {
       row.querySelector('.laneResolver').textContent = lane.resolver || '';
       row.querySelector('.laneDown').textContent = formatRate(speed('down', lane, before)).join(' ');
       row.querySelector('.laneUp').textContent = formatRate(speed('up', lane, before)).join(' ');
+      renderBondLanes(row, lane);
       const result = row.querySelector('.latency');
       latency(result, lane.pingMs);
       const ping = row.querySelector('button');

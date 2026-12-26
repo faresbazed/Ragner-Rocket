@@ -101,6 +101,7 @@
             <div class="laneInfo">
               <strong></strong> <span class="laneState"></span>
               <span class="laneResolver"></span>
+              <div class="bondLanes"></div>
             </div>
             <div class="laneRates">
               <span><i data-icon="arrow-down"></i><span class="laneDown" aria-label="Download"></span></span>
@@ -257,6 +258,16 @@
                   <div class="row">
                     <label for="resolver">Resolvers</label>
                     <input id="resolver" spellcheck="false" placeholder="IP:port, comma separated" />
+                  </div>
+                  <div class="row stack" id="bondHintRow" hidden>
+                    <p class="hint" id="bondHint"></p>
+                  </div>
+                  <div class="row switchRow" id="bondRow" hidden>
+                    <div>
+                      <label for="bond">Bond resolvers</label>
+                      <p class="hint">Combine every independent resolver into one tunnel with ragnar-bond. Needs the server's updated panel; falls back automatically when it is not available.</p>
+                    </div>
+                    <label class="switch"><input type="checkbox" id="bond" /><span></span></label>
                   </div>
                   <div class="row" id="keyRow">
                     <label for="pubkey">Public Key</label>

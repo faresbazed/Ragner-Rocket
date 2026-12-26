@@ -840,6 +840,42 @@ details[open] .block {
 .laneResolver:empty {
   display: none;
 }
+.bondLanes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.bondLanes:empty {
+  display: none;
+}
+.bondChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--sub);
+  background: var(--well);
+  border: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.bondChip strong {
+  font-weight: 600;
+  color: var(--text);
+}
+.bondChip .bondState {
+  text-transform: capitalize;
+}
+.bondChip[data-state='active'] .bondState {
+  color: var(--green);
+}
+.bondChip[data-state='stalled'] .bondState,
+.bondChip[data-state='dead'] .bondState {
+  color: #ffcf7c;
+}
 .laneRates > span {
   display: flex;
   align-items: center;

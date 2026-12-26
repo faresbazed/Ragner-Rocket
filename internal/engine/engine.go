@@ -16,21 +16,27 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/faresbazed/Ragner-Rocket/internal/aggregate"
 )
 
 type Profile struct {
-	Name          string `json:"name"`
-	Mode          string `json:"mode"`
-	Port          int    `json:"port"`
-	Sessions      int    `json:"sessions"`
-	AutoPing      bool   `json:"autoPing"`
-	Link          string `json:"link"`
-	NS            string `json:"ns"`
-	Pubkey        string `json:"pubkey"`
-	Resolver      string `json:"resolver"`
-	Cert          string `json:"cert"`
+	Name     string `json:"name"`
+	Mode     string `json:"mode"`
+	Port     int    `json:"port"`
+	Sessions int    `json:"sessions"`
+	AutoPing bool   `json:"autoPing"`
+	Link     string `json:"link"`
+	NS       string `json:"ns"`
+	Pubkey   string `json:"pubkey"`
+	Resolver string `json:"resolver"`
+	Cert     string `json:"cert"`
+	// Bond stripes one stream across every SlowDNS resolver with the
+	// server's ragnar-bond daemon. Off by default: a single resolver
+	// never pays for it, and an un-upgraded server falls back to the
+	// pooled resolver path automatically.
+	Bond          bool   `json:"bond"`
 	Host          string `json:"host"`
 	SSHPort       int    `json:"sshPort"`
 	Username      string `json:"username"`
@@ -148,12 +154,12 @@ func validEndpoint(s string) bool {
 
 type plan struct {
 	Profile
-	dns, slip, ssh, xray bool
-	proxy                *url.URL
-	resolverFlag         string
-	resolvers            []resolver
-	certificate          []byte
-	peer                 peer
+	dns, slip, ssh, xray, bond bool
+	proxy                      *url.URL
+	resolverFlag               string
+	resolvers                  []resolver
+	certificate                []byte
+	peer                       peer
 }
 
 // UDP depends on the entire path. Even an inner Xray cannot turn an
@@ -278,6 +284,9 @@ func prepare(p Profile) (plan, error) {
 			if e != nil || len(b) != 32 {
 				return q, errors.New("enter the 64 hex digits of the SlowDNS public key")
 			}
+			// Bonding needs at least two independent resolvers; with
+			// one resolver the pool bypasses it with zero overhead.
+			q.bond = p.Bond && len(q.resolvers) >= 2
 		} else {
 			der, err := base64.StdEncoding.DecodeString(strings.TrimSpace(p.Cert))
 			if block, _ := pem.Decode([]byte(p.Cert)); block != nil && block.Type == "CERTIFICATE" {
@@ -432,15 +441,24 @@ func resolverArgs(q plan) []string {
 	return args
 }
 
-func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string) (aggregate.Dial, error) {
+func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string, noBond *atomic.Bool) (aggregate.Dial, error) {
 	dial := aggregate.Dial(aggregate.Direct)
 	var endpoint string
 	var err error
+	var lanes *bondLanes
 	if q.dns || q.slip {
 		if q.dns {
-			endpoint, err = r.launch(ctx, "dnstt-client", func(port int) ([]string, []byte) {
-				return append(resolverArgs(q), "-pubkey", q.Pubkey, q.NS, local(port)), nil
-			}, false)
+			if q.bond && !noBond.Load() {
+				// One dnstt-client per resolver, striped into one
+				// stream by the bond layer. A server without
+				// ragnar-bond falls back to the pooled path below.
+				lanes, err = r.openBondLanes(ctx, q, noBond)
+			}
+			if err == nil && lanes == nil {
+				endpoint, err = r.launch(ctx, "dnstt-client", func(port int) ([]string, []byte) {
+					return append(resolverArgs(q), "-pubkey", q.Pubkey, q.NS, local(port)), nil
+				}, false)
+			}
 		} else {
 			// Slipstream exposes a local SOCKS endpoint. For SSH, use it to
 			// open exactly the configured SSH host and port through the tunnel.
@@ -453,6 +471,9 @@ func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string)
 		if err != nil {
 			return nil, err
 		}
+		if lanes != nil {
+			r.bond = lanes
+		}
 	}
 	if q.ssh {
 		sshTarget := endpoint
@@ -464,6 +485,11 @@ func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string)
 		} else if q.slip {
 			sshTarget = net.JoinHostPort(q.Host, strconv.Itoa(q.SSHPort))
 			dialTarget = sshTarget
+		} else if lanes != nil {
+			// The SSH connection itself is the bonded stream: every
+			// channel above it is striped across all resolvers.
+			dial = r.bondDialer(lanes)
+			sshTarget, dialTarget = "ragnar-bond", "ragnar-bond"
 		}
 		dial, err = r.openSSH(ctx, q, dialTarget, sshTarget, dial)
 		if err != nil {
@@ -482,6 +508,14 @@ func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string)
 		relay := target
 		nativeUDP := q.peer.udp || q.allowsUDP() && (q.peer.protocol == "socks" || q.peer.protocol == "shadowsocks")
 		switch {
+		case lanes != nil && directDNSRelay(q):
+			// Direct Xray over bonded lanes: every relayed connection
+			// is striped across all resolvers instead of riding one
+			// dnstt-client.
+			relay, e = r.bondBridge(lanes)
+			if e != nil {
+				return nil, e
+			}
 		case directDNSRelay(q):
 			// SlowDNS without SSH is a fixed forwarder: point Xray straight
 			// at this lane's dnstt-client listener instead of adding a

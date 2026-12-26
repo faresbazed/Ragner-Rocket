@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/faresbazed/Ragner-Rocket/internal/aggregate"
+	"github.com/faresbazed/Ragner-Rocket/internal/bond"
 )
 
 // A scope owns a group of resources which must stop together. SSH, engine
@@ -44,6 +45,10 @@ type Run struct {
 	// demand so concurrent streams spread over online and waking lanes.
 	demand    atomic.Int64
 	congested atomic.Bool
+	// noBond is set when the server's SlowDNS entry did not answer the
+	// ragnar-bond handshake; every lane then keeps using the pooled
+	// resolver path for the rest of the run.
+	noBond atomic.Bool
 }
 
 // Port is the internal loopback SOCKS5 bridge port the VPN adapter forwards
@@ -59,6 +64,9 @@ type laneRun struct {
 	// Latest KCP queue signal from the patched dnstt-client
 	// ("kcp window N (srtt Xms, baseline Yms)").
 	srttMs, baseMs, srttAt atomic.Int64
+	// bond holds the per-resolver instances when this generation runs
+	// ragnar-bond; nil on every non-bonded lane.
+	bond *bondLanes
 }
 
 // observeKCP records the KCP smoothed RTT and its baseline from the patched
@@ -243,6 +251,10 @@ type LaneStats struct {
 	Up       int64  `json:"up"`
 	Down     int64  `json:"down"`
 	Active   int64  `json:"active"`
+	// Bond carries the per-resolver breakdown when this lane runs
+	// ragnar-bond: state, round trip, throughput and active share of
+	// each independent DNS path.
+	Bond []bond.LaneStat `json:"bond,omitempty"`
 }
 
 func (r *Run) Stats() Stats {
@@ -258,6 +270,9 @@ func (r *Run) Stats() Stats {
 			l.PingMs = &v
 		}
 		s.mu.Unlock()
+		if lane := s.lane.Load(); lane != nil && lane.bond != nil {
+			l.Bond = lane.bond.collector.stats()
+		}
 		switch l.State {
 		case "online":
 			st.Online++
@@ -468,13 +483,18 @@ func (r *Run) SetAutoPing(on bool) {
 
 // A slot gets its own copy of the plan. With a single SlowDNS resolver (or
 // Slipstream) sessions rotate across the resolver list; with two or more
-// SlowDNS resolvers every session pools all of them inside its dnstt-client.
+// SlowDNS resolvers every session pools all of them inside its dnstt-client,
+// or, when bonding is on, stripes one stream across one instance per
+// resolver.
 func (q plan) forSession(index int) (plan, string) {
 	if len(q.resolvers) == 0 {
 		return q, ""
 	}
 	if q.dns && len(q.resolvers) > 1 {
 		q.Resolver, q.resolverFlag = q.resolvers[0].address, q.resolvers[0].flag
+		if q.bond {
+			return q, fmt.Sprintf("%s +%d bonded", q.resolvers[0].display(), len(q.resolvers)-1)
+		}
 		return q, fmt.Sprintf("%s +%d", q.resolvers[0].display(), len(q.resolvers)-1)
 	}
 	v := q.resolvers[index%len(q.resolvers)]
@@ -555,7 +575,7 @@ func (s *session) supervise(r *Run, q plan, certPath string, first chan<- error,
 	for r.ctx.Err() == nil {
 		lane := &laneRun{scope: newScope(r.ctx)}
 		ctx, cancel := context.WithTimeout(lane.ctx, 50*time.Second)
-		dial, err := lane.startLane(ctx, q, s.id-1, certPath)
+		dial, err := lane.startLane(ctx, q, s.id-1, certPath, &r.noBond)
 		if err == nil {
 			err = ctx.Err()
 		}

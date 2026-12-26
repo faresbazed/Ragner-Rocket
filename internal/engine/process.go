@@ -106,6 +106,21 @@ func (r *ring) tail() string {
 type buildCommand func(int) ([]string, []byte)
 
 func (r *laneRun) launch(ctx context.Context, name string, build buildCommand, isSOCKS bool) (string, error) {
+	if r.stderr == nil {
+		r.stderr = &ring{}
+	}
+	if name == "dnstt-client" {
+		// Its KCP window log lines carry the queue signal the pool
+		// watches for congestion.
+		r.stderr.onLine = r.observeKCP
+	}
+	return r.launchRing(ctx, name, build, isSOCKS, r.stderr)
+}
+
+// launchRing starts one engine process announcing on an ephemeral
+// loopback port. ring captures its diagnostics; the per-resolver bond
+// instances each bring their own so their KCP telemetry stays apart.
+func (r *laneRun) launchRing(ctx context.Context, name string, build buildCommand, isSOCKS bool, out *ring) (string, error) {
 	path, err := binary(name)
 	if err != nil {
 		return "", err
@@ -130,17 +145,12 @@ func (r *laneRun) launch(ctx context.Context, name string, build buildCommand, i
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
-	if r.stderr == nil {
-		r.stderr = &ring{}
-	}
-	if name == "dnstt-client" {
-		// Its KCP window log lines carry the queue signal the pool watches
-		// for congestion.
-		r.stderr.onLine = r.observeKCP
+	if out == nil {
+		out = &ring{}
 	}
 	// Xray logs to stdout, so both streams are kept for the error message.
-	cmd.Stdout = r.stderr
-	cmd.Stderr = r.stderr
+	cmd.Stdout = out
+	cmd.Stderr = out
 	hideWindow(cmd)
 	ln.Close()
 	if err = cmd.Start(); err != nil {
@@ -164,7 +174,7 @@ func (r *laneRun) launch(ctx context.Context, name string, build buildCommand, i
 			return "", fmt.Errorf("%s startup cancelled or timed out", name)
 		case <-ticker.C:
 			if waitForLog {
-				if r.stderr.contains("effective MTU") {
+				if out.contains("effective MTU") {
 					select {
 					case <-exited:
 						return "", fmt.Errorf("%s exited during setup%s", name, r.diagnostic())
