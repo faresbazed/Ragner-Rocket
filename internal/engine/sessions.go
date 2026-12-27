@@ -504,10 +504,11 @@ func (q plan) forSession(index int) (plan, string) {
 
 func (r *Run) startSessions(q plan, certPath string) error {
 	r.autoPing.Store(q.AutoPing)
-	r.wg.Go(r.watchCongestion)
 	first := make(chan error, q.Sessions)
 	ready := make(chan struct{})
 	signalReady := sync.OnceFunc(func() { close(ready) })
+	// The lane table must exist before the congestion watcher starts:
+	// its first tick can arrive while this loop is still filling it.
 	r.lanes = make([]*session, q.Sessions)
 	for i := range r.lanes {
 		lanePlan, label := q.forSession(i)
@@ -515,6 +516,7 @@ func (r *Run) startSessions(q plan, certPath string) error {
 		r.lanes[i] = s
 		r.wg.Go(func() { s.supervise(r, lanePlan, certPath, first, signalReady) })
 	}
+	r.wg.Go(r.watchCongestion)
 	// Connect with the first session straight away. More sessions join on
 	// demand, or as soon as this one fails, instead of making startup wait
 	// for every server handshake.
