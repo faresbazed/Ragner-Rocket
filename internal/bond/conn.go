@@ -47,12 +47,15 @@ func (c *Conn) CloseWrite() error {
 }
 
 // Close half-closes this direction and tears the session down after a
-// brief drain, without blocking the caller.
+// drain, without blocking the caller.
 func (c *Conn) Close() error {
 	c.closeOnce.Do(func() {
 		c.sess.closeWrite()
 		go func() {
-			c.sess.drain(c.sess.cfg.closeLinger())
+			// The floor is the configured linger; the tail may take
+			// longer to acknowledge, bounded so a stuck peer cannot
+			// hold the teardown forever.
+			c.sess.drain(c.sess.cfg.closeLinger(), 30*time.Second)
 			c.sess.teardown()
 		}()
 	})

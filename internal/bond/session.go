@@ -164,6 +164,7 @@ type lane struct {
 	acked    atomic.Int64 // cumulative acked bytes since the last tick
 	ackedAt  atomic.Int64 // window start for the rate estimate
 	ackBps   atomic.Int64
+	inflight atomic.Int64 // unacked bytes last assigned to this lane
 }
 
 const (
@@ -229,7 +230,12 @@ func (s *session) addLane(conn net.Conn, index int, label string) *lane {
 	s.mu.Lock()
 	s.lanes = append(s.lanes, l)
 	s.mu.Unlock()
-	s.wg.Add(2)
+	// Control frames (pings, pongs, acks, the close) run on their own
+	// writer so a backpressured data write cannot delay them: a stalled
+	// dnstt stream blocks its data writes for seconds, and the round-trip
+	// and stall detection must stay accurate through exactly that.
+	s.wg.Add(3)
+	go func() { defer s.wg.Done(); s.laneCtlWriter(l) }()
 	go func() { defer s.wg.Done(); s.laneWriter(l) }()
 	go func() { defer s.wg.Done(); s.laneReader(l) }()
 	return l
@@ -303,12 +309,13 @@ func holesOf(r *recvSide) []hole {
 }
 
 // readReady drains reassembled bytes without blocking. It returns
-// io.EOF once the peer closed and every byte was delivered, a fatal
-// error, or (0, nil) when the caller should wait for more frames.
+// io.EOF only once the peer closed AND every byte up to the close point
+// was delivered: frames still missing when the CLOSE arrives are
+// recovered by retransmission, and a hole must not turn into EOF.
 func (s *session) readReady(b []byte) (int, error) {
 	s.recv.mu.Lock()
 	n := recvFill(&s.recv, b)
-	eof := s.recv.eof && s.recv.readyB == 0
+	eof := s.recv.eof && s.recv.readyB == 0 && s.recv.next >= s.recv.eofSeq
 	err := s.recv.err
 	s.recv.mu.Unlock()
 	if n > 0 {
@@ -406,7 +413,9 @@ func (s *session) write(b []byte, abort <-chan struct{}) (int, error) {
 		n := min(len(b), s.cfg.frameSize())
 		start := s.send.next
 		s.send.next += uint64(n)
-		rec := &pending{frame: encodeData(nil, start, b[:n]), start: start, size: n, sentAt: time.Now()}
+		// laneID -1 means "never queued": the inflight accounting adds
+		// the frame's bytes to the lane that first takes it.
+		rec := &pending{frame: encodeData(nil, start, b[:n]), start: start, size: n, laneID: -1, sentAt: time.Now()}
 		s.send.frames[start] = rec
 		s.send.unacked += n
 		s.send.mu.Unlock()
@@ -428,9 +437,22 @@ func (s *session) enqueueData(rec *pending, exclude int, abort <-chan struct{}) 
 			case l.data <- rec.frame:
 				l.queued.Add(int64(rec.size))
 				s.send.mu.Lock()
+				prev := rec.laneID
 				rec.laneID = l.id
 				rec.sentAt = time.Now()
 				s.send.mu.Unlock()
+				// Unacked bytes are the true backlog a scheduler sees:
+				// the write queue drains into the transport's own
+				// buffers almost at once, but until the frame is
+				// acknowledged the lane still owes the work.
+				if prev != l.id {
+					l.inflight.Add(int64(rec.size))
+					if prev >= 0 {
+						if old := s.laneByID(prev); old != nil && old != l {
+							old.inflight.Add(-int64(rec.size))
+						}
+					}
+				}
 				return nil
 			default:
 			}
@@ -474,13 +496,24 @@ func (s *session) pickLane(exclude int) *lane {
 		if queued >= int64(s.cfg.queuePerLane()) {
 			continue
 		}
-		rate := l.ackBps.Load()
-		if rate < 16<<10 {
-			rate = 16 << 10
+		rtt := l.rttUs.Load()
+		if rtt == 0 {
+			rtt = 250_000 // no sample yet: a sober prior, not zero
 		}
-		cost := l.rttUs.Load() + (queued+int64(s.cfg.frameSize()))*1_000_000/rate
+		rate := l.ackBps.Load()
+		if rate < 256<<10 {
+			// An unmeasured lane must not look slower than a measured
+			// one: a lane that never receives traffic never measures a
+			// rate, and the scheduler would starve it for good.
+			rate = 256 << 10
+		}
+		// Unacked bytes are the backlog that still owes the lane's
+		// bandwidth; the write queue alone drains into the transport's
+		// buffers almost at once and hides the real load.
+		backlog := queued + l.inflight.Load()
+		cost := rtt + (backlog+int64(s.cfg.frameSize()))*1_000_000/rate
 		if l.state.Load() == laneStalled {
-			cost += s.cfg.stallAfter(time.Duration(l.rttUs.Load())*time.Microsecond).Microseconds() * 4
+			cost += s.cfg.stallAfter(time.Duration(rtt)*time.Microsecond).Microseconds() * 4
 		}
 		if best == nil || cost < bestCost {
 			best, bestCost = l, cost
@@ -544,44 +577,37 @@ func (s *session) enqueueCtl(frame []byte, preferred *lane) bool {
 	return false
 }
 
-// processAck frees frames the peer acknowledged and wakes writers.
+// processAck frees frames the peer acknowledged, credits the bytes to
+// the lanes that carried them and wakes writers.
 func (s *session) processAck(ack uint64, holes []hole) {
-	s.send.mu.Lock()
-	var freed int
-	credited := -1
-	for start, rec := range s.send.frames {
+	covered := func(rec *pending) bool {
 		if rec.start+uint64(rec.size) <= ack {
-			delete(s.send.frames, start)
-			s.send.unacked -= rec.size
-			freed += rec.size
-			credited = rec.laneID
-			continue
+			return true
 		}
 		for _, h := range holes {
 			if h.start <= rec.start && rec.start+uint64(rec.size) <= h.start+uint64(h.count) {
-				delete(s.send.frames, start)
-				s.send.unacked -= rec.size
-				freed += rec.size
-				credited = rec.laneID
-				break
+				return true
 			}
+		}
+		return false
+	}
+	s.send.mu.Lock()
+	credited := make(map[int]int)
+	for start, rec := range s.send.frames {
+		if covered(rec) {
+			delete(s.send.frames, start)
+			s.send.unacked -= rec.size
+			credited[rec.laneID] += rec.size
 		}
 	}
 	s.wakeWriters()
 	s.send.mu.Unlock()
-	if freed > 0 && credited >= 0 {
-		s.mu.Lock()
-		var l *lane
-		for _, cand := range s.lanes {
-			if cand.id == credited {
-				l = cand
-				break
-			}
-		}
-		s.mu.Unlock()
-		if l != nil {
+	now := time.Now().UnixMicro()
+	for laneID, freed := range credited {
+		if l := s.laneByID(laneID); l != nil {
 			l.acked.Add(int64(freed))
-			l.ackAt.Store(time.Now().UnixMicro())
+			l.inflight.Add(-int64(freed))
+			l.ackAt.Store(now)
 		}
 	}
 }
@@ -627,22 +653,45 @@ func (s *session) closeWrite() {
 	}
 }
 
-// drain waits until this direction is fully acknowledged or the linger
-// expires.
-func (s *session) drain(after time.Duration) {
+// drain waits until this direction is fully acknowledged. The linger is
+// the floor; beyond it, draining continues while the tail keeps moving
+// (retransmissions still making progress), and gives up after the cap so
+// a close right after a large burst does not abandon the tail.
+func (s *session) drain(linger, cap time.Duration) {
+	if cap < linger {
+		cap = linger
+	}
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
-	deadline := time.NewTimer(after)
-	defer deadline.Stop()
+	hard := time.NewTimer(cap)
+	defer hard.Stop()
+	lingerTimer := time.NewTimer(linger)
+	defer lingerTimer.Stop()
+	lastUnacked := -1
+	lastProgress := time.Now()
 	for {
 		s.send.mu.Lock()
-		done := s.send.closed && s.send.unacked == 0
+		unacked := s.send.unacked
+		done := s.send.closed && unacked == 0
 		s.send.mu.Unlock()
 		if done {
 			return
 		}
+		if unacked != lastUnacked {
+			lastUnacked = unacked
+			lastProgress = time.Now()
+		}
 		select {
-		case <-deadline.C:
+		case <-lingerTimer.C:
+			// Past the floor: a tail lost to a resolver's drops is
+			// recovered by dnstt's own retransmission, which can take
+			// several seconds to come through — far longer than the
+			// linger. Keep waiting while anything still moves.
+			if time.Since(lastProgress) > 12*time.Second {
+				return
+			}
+			lingerTimer.Reset(3 * time.Second)
+		case <-hard.C:
 			return
 		case <-s.done:
 			return
@@ -749,20 +798,30 @@ func (s *session) retransmitFrom(from *lane) {
 
 // ---- lane goroutines ----
 
-func (s *session) laneWriter(l *lane) {
+func (s *session) laneCtlWriter(l *lane) {
 	for {
-		var frame []byte
-		var data bool
 		select {
 		case <-s.done:
 			return
-		case frame = <-l.ctl:
+		case frame := <-l.ctl:
+			l.conn.SetWriteDeadline(time.Now().Add(2 * time.Minute))
+			if _, err := l.conn.Write(frame); err != nil {
+				s.laneDead(l)
+				return
+			}
+		}
+	}
+}
+
+func (s *session) laneWriter(l *lane) {
+	for {
+		var frame []byte
+		select {
+		case <-s.done:
+			return
 		case frame = <-l.data:
-			data = true
 		}
-		if data {
-			l.queued.Add(-int64(len(frame) - 13))
-		}
+		l.queued.Add(-int64(len(frame) - 13))
 		l.conn.SetWriteDeadline(time.Now().Add(5 * time.Minute))
 		if _, err := l.conn.Write(frame); err != nil {
 			s.laneDead(l)
