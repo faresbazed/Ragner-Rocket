@@ -69,16 +69,36 @@ func (t *congestionTracker) evaluate(now time.Time, samples []windowSample) bool
 	return t.congested
 }
 
-// windowSample snapshots this session's lane telemetry.
-func (s *session) windowSample() windowSample {
-	sample := windowSample{stalled: s.stall() > 0}
-	if l := s.lane.Load(); l != nil {
-		if at := l.srttAt.Load(); at > 0 {
-			sample.at = time.Unix(0, at)
-			sample.srtt, sample.base = l.srttMs.Load(), l.baseMs.Load()
-		}
+// windowSample snapshots this lane's KCP telemetry. A bonded lane
+// contributes one sample per resolver instance, so a single inflated
+// resolver still counts.
+func (s *session) windowSamples() []windowSample {
+	l := s.lane.Load()
+	if l == nil {
+		return []windowSample{{stalled: s.stall() > 0}}
 	}
-	return sample
+	if l.bond != nil {
+		samples := make([]windowSample, 0, len(l.bond.kcp))
+		stalled := s.stall() > 0
+		for _, cell := range l.bond.kcp {
+			if cell == nil {
+				continue
+			}
+			sample := windowSample{stalled: stalled}
+			if at := cell.at.Load(); at > 0 {
+				sample.at = time.Unix(0, at)
+				sample.srtt, sample.base = cell.srttMs.Load(), cell.baseMs.Load()
+			}
+			samples = append(samples, sample)
+		}
+		return samples
+	}
+	sample := windowSample{stalled: s.stall() > 0}
+	if at := l.srttAt.Load(); at > 0 {
+		sample.at = time.Unix(0, at)
+		sample.srtt, sample.base = l.srttMs.Load(), l.baseMs.Load()
+	}
+	return []windowSample{sample}
 }
 
 // watchCongestion feeds the pool's lanes into the congestion tracker until
@@ -95,7 +115,7 @@ func (r *Run) watchCongestion() {
 		case now := <-ticker.C:
 			samples = samples[:0]
 			for _, s := range r.lanes {
-				samples = append(samples, s.windowSample())
+				samples = append(samples, s.windowSamples()...)
 			}
 			r.congested.Store(tracker.evaluate(now, samples))
 		}
