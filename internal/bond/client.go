@@ -146,7 +146,11 @@ func Dial(ctx context.Context, cfg ClientConfig) (*Conn, error) {
 // Probe checks whether the endpoint reaches a ragnar-bond daemon by
 // opening one lane and waiting for its accept. It closes the lane
 // again; the daemon dials its upstream only on the first data frame, so
-// a probe costs one round trip and no backend connection.
+// a probe costs one round trip and no backend connection. Every
+// failure to obtain the accept reports ErrNotBonded with its cause: a
+// non-bond server may answer with its SSH banner, or reset the lane
+// without ever reading the hello, and both mean "bonding is not
+// available here, use the single-lane path".
 func Probe(ctx context.Context, endpoint string, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = 6 * time.Second
@@ -155,16 +159,16 @@ func Probe(ctx context.Context, endpoint string, timeout time.Duration) error {
 	defer cancel()
 	conn, err := DefaultDialer(dialCtx, endpoint)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: cannot reach the lane: %v", ErrNotBonded, err)
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(timeout))
 	var sid [16]byte
 	if _, err := rand.Read(sid[:]); err != nil {
-		return err
+		return fmt.Errorf("%w: cannot prepare the lane: %v", ErrNotBonded, err)
 	}
 	if _, err := conn.Write(helloClient(nil, sid)); err != nil {
-		return err
+		return fmt.Errorf("%w: cannot send the lane hello: %v", ErrNotBonded, err)
 	}
 	return readServerHello(conn)
 }

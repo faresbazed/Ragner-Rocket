@@ -128,11 +128,16 @@ func helloClient(dst []byte, sid [16]byte) []byte {
 
 // readServerHello reads the daemon's reply and reports whether it is a
 // valid ragnar-bond accept. Anything else means the far end is not a
-// bond daemon (typically the SSH backend answering with its banner).
+// bond daemon (typically the SSH backend answering with its banner, or
+// a socket it resets without reading the lane's hello - a server that
+// closes with unread data sends an RST, which aborts this read on
+// Windows before any banner bytes arrive). Every failure therefore
+// reports ErrNotBonded with the cause, so the caller falls back to the
+// single-lane path either way.
 func readServerHello(r io.Reader) error {
 	var buf [serverHelloLen]byte
 	if _, err := io.ReadFull(r, buf[:]); err != nil {
-		return err
+		return fmt.Errorf("%w: no bond reply: %v", ErrNotBonded, err)
 	}
 	if string(buf[:magicLen]) != Magic {
 		return fmt.Errorf("%w: peer answered %q", ErrNotBonded, firstLine(buf[:]))
