@@ -65,6 +65,22 @@ def build(args, work):
     dnstt = extract(args.cache, work / 'dnstt', DNSTT_URL,
                     '47be954e5310ef4b74314da052c45f2b5957d4229102afd6e3e75df06e7d7fe5')
     patch_dnstt(dnstt)
+    # CI reuses the published Xray and Slipstream engines, but the DNS
+    # client must always match the flags supported by this checkout.
+    for abi in args.abis:
+        goarch, arch, machine, _ = TARGETS[abi]
+        dest = args.out / abi
+        dest.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, CC=str(tools / (arch + '-linux-android26-clang')),
+                   AR=str(tools / 'llvm-ar'), PATH=str(tools) + os.pathsep + os.environ['PATH'])
+        subprocess.run(['go', 'build', '-mod=readonly', '-trimpath', '-buildvcs=false', '-buildmode=pie',
+                        '-ldflags=-s -w -extldflags=-Wl,-z,max-page-size=16384',
+                        '-o', work / 'dnstt-client', './dnstt-client'], cwd=dnstt, check=True,
+                       env={**env, 'GOOS': 'android', 'GOARCH': goarch, 'CGO_ENABLED': '1',
+                            'GOTOOLCHAIN': 'go1.26.0'})
+        stage(dest / 'libdnstt.so', (work / 'dnstt-client').read_bytes(), machine)
+    if args.dnstt_only:
+        return
     slip = extract(args.cache, work / 'slip', SLIP_URL,
                    '9a492520a60eec6dcefd9da1c0e1409334fdf63e58132c5f8ef4b7da736a15d1')
     pico = extract(args.cache, work / 'pico', PICO_URL,
@@ -105,12 +121,6 @@ def build(args, work):
         cc = str(tools / (target + '26-clang'))
         ar = str(tools / 'llvm-ar')
         env = {**os.environ, 'CC': cc, 'AR': ar, 'PATH': str(tools) + os.pathsep + os.environ['PATH']}
-        subprocess.run(['go', 'build', '-mod=readonly', '-trimpath', '-buildvcs=false', '-buildmode=pie',
-                        '-ldflags=-s -w -extldflags=-Wl,-z,max-page-size=16384',
-                        '-o', work / 'dnstt-client', './dnstt-client'], cwd=dnstt, check=True,
-                       env={**env, 'GOOS': 'android', 'GOARCH': goarch, 'CGO_ENABLED': '1',
-                            'GOTOOLCHAIN': 'go1.26.0'})
-        stage(dest / 'libdnstt.so', (work / 'dnstt-client').read_bytes(), machine)
         pico_build = work / ('picoquic-' + abi)
         cargo_var = 'CARGO_TARGET_' + target.upper().replace('-', '_')
         env.update({cargo_var + '_LINKER': cc, cargo_var + '_RUSTFLAGS': '-C link-arg=-Wl,-z,max-page-size=16384',
@@ -129,6 +139,7 @@ def build(args, work):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--dnstt-only', action='store_true', help='Rebuild only the DNS engine in a staged tree')
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--ndk', type=Path, default=os.environ.get('ANDROID_NDK_HOME'))
     parser.add_argument('--cache', type=Path)

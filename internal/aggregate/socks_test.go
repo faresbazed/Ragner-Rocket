@@ -188,3 +188,18 @@ func TestRankStallAndRate(t *testing.T) {
 		t.Fatal("unmeasured lane should beat a 5.8 s lane")
 	}
 }
+
+func TestRoundRobinKeepsBusySessionsInRotation(t *testing.T) {
+	lanes := []Lane{{Load: func() int { return 10 }}, {Load: func() int { return 0 }}}
+	var adaptive Server
+	if adaptive.orderLanes(lanes, false)[0].Load() != 0 {
+		t.Fatal("adaptive did not prefer idle lane")
+	}
+	s := Server{RoundRobin: true}
+	for i, want := range []int{10, 0, 10, 0} {
+		ordered := s.orderLanes(lanes, false)
+		if ordered[0].Load() != want || ordered[1].Load() == want {
+			t.Fatalf("wrong rotation or fallback at stream %d", i)
+		}
+	}
+}

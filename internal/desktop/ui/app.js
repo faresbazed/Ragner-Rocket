@@ -59,7 +59,13 @@ const XHTTP_MODES = ['auto', 'packet-up', 'stream-up', 'stream-one'].map((v) => 
 }));
 const HEADER_TYPES = ['none', 'srtp', 'utp', 'wechat-video', 'dtls', 'wireguard'].map((v) => ({ value: v, label: v }));
 
+const SESSION_MODES = [
+  { value: 'adaptive', label: 'Adaptive', sub: 'Start one session and add more as needed. Prefer less busy sessions.' },
+  { value: 'tunnelkit', label: 'TunnelKit', sub: 'Start all sessions immediately. Rotate connections and tune DNS manually.' },
+];
+const TUNING_DEFAULTS = { kcpWindow: 512, qnameLimit: 255, ednsSize: 0 };
 const PROFILE_KEYS = [
+  'sessionMode', ...Object.keys(TUNING_DEFAULTS),
   'name', 'mode', 'port', 'sessions', 'autoPing', 'link', 'ns', 'pubkey', 'resolver', 'cert', 'host',
   'sshPort', 'username', 'password', 'privateKey', 'keyPassphrase', 'tls', 'fingerprint', 'sni', 'payload',
   'proxy', 'proto', 'serverHost', 'serverPort', 'uuid', 'method', 'encryption', 'network', 'path',
@@ -107,6 +113,7 @@ function blankDraft() {
     transport: 'websocket',
     tls: 'none',
     dnsTunnel: 'none',
+    sessionMode: 'adaptive',
     udpRelay: 'on',
     fragment: 'off',
     xhttpMode: 'auto',
@@ -296,7 +303,9 @@ $('pickerClose').onclick = () => $('picker').close();
 
 function emptyProfile() {
   const p = {};
-  for (const key of PROFILE_KEYS) p[key] = '';
+  for (const key of PROFILE_KEYS) {
+    if (key !== 'sessionMode' && !(key in TUNING_DEFAULTS)) p[key] = '';
+  }
   Object.assign(p, {
     name: '', mode: 'xray', port: 0, sessions: DEFAULT_SESSIONS, autoPing: false,
     sshPort: 22, serverPort: 0, mux: true, udpRelay: 'on', fragment: 'off', tfo: false,
@@ -442,6 +451,7 @@ function resetEditor() {
   $('allowInsecureSsh').checked = false;
   $('sshPort').value = '22';
   $('sessions').value = DEFAULT_SESSIONS;
+  for (const [key, value] of Object.entries(TUNING_DEFAULTS)) $(key).value = value;
   $('path').value = '';
   document.querySelectorAll('[data-reveal]').forEach((button) => reveal(button, false));
 }
@@ -449,6 +459,7 @@ function resetEditor() {
 function draftFromProfile(p, isFull) {
   draft = blankDraft();
   if (isFull) {
+    if (p.sessionMode === 'tunnelkit') draft.sessionMode = 'tunnelkit';
     // A standalone Slipstream profile from an older build is opened as an SSH
     // profile using the optional Slipstream tunnel, so it stays editable.
     if (['ssh', 'tls', 'ws', 'slowdns', 'slipstream-ssh', 'slipstream'].includes(p.mode)) {
@@ -553,8 +564,13 @@ function renderSummary() {
   if (slowdnsXray) $('mux').checked = false;
   $('muxHint').hidden = !slowdnsXray;
   const resolverCount = String($('resolver').value || '').split(/[,\n\r]+/).map((s) => s.trim()).filter(Boolean).length;
-  const bondOn = slowdns && $('bond').checked;
-  $('bondRow').hidden = !slowdns;
+  const manual = slowdns && draft.sessionMode === 'tunnelkit';
+  $('sessionModeRow').hidden = !slowdns;
+  $('sessionModeValue').textContent = manual ? 'TunnelKit' : 'Adaptive';
+  $('sessionTuning').hidden = !manual;
+  for (const key of Object.keys(TUNING_DEFAULTS)) $(key).disabled = !manual;
+  const bondOn = slowdns && !manual && $('bond').checked;
+  $('bondRow').hidden = !slowdns || manual;
   $('resolverHint').textContent = slowdns
     ? resolverCount <= 1
       ? 'SlowDNS also accepts HTTPS resolver URLs. One resolver carries every session: add a second resolver (comma- or newline-separated) to run more paths in parallel.'
@@ -562,15 +578,18 @@ function renderSummary() {
         ? 'Two IPs from the same carrier usually share one limit, so pick different providers. 1.1.1.1 is typically slower than your carrier DNS or 8.8.8.8. SlowDNS also accepts HTTPS resolver URLs.'
         : 'SlowDNS stripes queries across your resolvers inside each session; sessions share them. Two IPs from the same carrier usually share one limit; 1.1.1.1 is typically slower than carrier DNS or 8.8.8.8.'
     : 'Separate resolvers with commas or new lines to rotate them across sessions.';
+  if (manual) $('resolverHint').textContent = 'Sessions take turns using the listed resolvers, one per session. Add at least one session per resolver to use them all.';
   $('bondHintRow').hidden = !(slowdns && bondOn && resolverCount < 2);
   $('bondHint').textContent = 'Bonding needs at least two independent resolvers: add a second one (comma- or newline-separated), or turn bonding off to keep the plain pooled path.';
-  $('sessionsHint').textContent = slowdns
-    ? bondOn
-      ? 'Every bonded session already uses all resolvers: 1–2 sessions is usually enough.'
-      : resolverCount <= 1
-        ? 'SlowDNS on one resolver: 2–4 sessions is usually fastest; each extra session shares the same resolver queue.'
-        : 'SlowDNS stripes queries across your resolvers. Extra sessions share each resolver queue.'
-    : 'One session carries the first connection; more join as parallel streams need them, up to this limit.';
+  $('sessionsHint').textContent = manual
+    ? 'All sessions start immediately. New connections rotate across sessions. More sessions use more battery and data.'
+    : !slowdns
+      ? 'One session carries the first connection; more join as parallel streams need them, up to this limit.'
+      : bondOn
+        ? 'Every bonded session already uses all resolvers: 1–2 sessions is usually enough.'
+        : resolverCount <= 1
+          ? 'SlowDNS on one resolver: 2–4 sessions is usually fastest; each extra session shares the same resolver queue.'
+          : 'SlowDNS stripes queries across your resolvers. Extra sessions share each resolver queue.';
   updateHints();
 }
 
@@ -862,12 +881,32 @@ function startManual() {
 }
 
 // Build the profile object the backend receives from the current editor.
+function validSessionSettings() {
+  if (draft.dnsTunnel === 'slowdns' && draft.sessionMode === 'tunnelkit') {
+    $('qnameLimit').min = 105 + $('ns').value.trim().replace(/\.$/, '').length;
+    const size = $('ednsSize').valueAsNumber;
+    $('ednsSize').setCustomValidity(size > 0 && size < 512 ? 'Enter 0 or 512–4096 bytes.' : '');
+    for (const key of Object.keys(TUNING_DEFAULTS)) {
+      if (!$(key).reportValidity()) return false;
+    }
+  }
+  return true;
+}
+
 function buildProfile() {
   const p = emptyProfile();
   const family = TYPES[draft.type].family;
   p.mode = profileMode();
   p.name = $('name').value.trim();
   p.sessions = Math.min(32, Math.max(1, Math.round(toInt($('sessions').value, 1)) || 1));
+  if (draft.dnsTunnel === 'slowdns') {
+    if (draft.sessionMode === 'tunnelkit') {
+      p.sessionMode = 'tunnelkit';
+      for (const key of Object.keys(TUNING_DEFAULTS)) p[key] = $(key).valueAsNumber;
+    } else {
+      p.bond = $('bond').checked;
+    }
+  }
   p.autoPing = $('autoPing').checked;
   p.proxy = buildProxy();
   p.payload = $('payload').value.trim();
@@ -912,7 +951,6 @@ function buildProfile() {
       p.resolver = $('resolver').value.trim();
       p.pubkey = draft.dnsTunnel === 'slowdns' ? $('pubkey').value.trim() : '';
       p.cert = draft.dnsTunnel === 'slipstream' ? $('cert').value.trim() : '';
-      p.bond = draft.dnsTunnel === 'slowdns' && $('bond').checked;
     }
   } else {
     p.host = $('host').value.trim();
@@ -930,7 +968,6 @@ function buildProfile() {
       p.resolver = $('resolver').value.trim();
       p.pubkey = draft.dnsTunnel === 'slowdns' ? $('pubkey').value.trim() : '';
       p.cert = draft.dnsTunnel === 'slipstream' ? $('cert').value.trim() : '';
-      p.bond = draft.dnsTunnel === 'slowdns' && $('bond').checked;
     }
     if (draft.dnsTunnel === 'slowdns') p.host = '';
   }
@@ -1014,6 +1051,11 @@ async function openProfileObject(p) {
         for (const key of ['name', 'id', 'sessions', 'autoPing', 'sni', 'verifyName', 'allowInsecure', 'payload', 'proxy']) {
           const v = profile[key];
           if (v !== undefined && v !== '' && v !== false && v !== null) overrides[key] = v;
+        }
+        if (profile.mode === 'slowdns-xray') {
+          for (const key of ['mode', 'ns', 'resolver', 'pubkey', 'bond', 'sessionMode', ...Object.keys(TUNING_DEFAULTS)]) {
+            if (profile[key] !== undefined) overrides[key] = profile[key];
+          }
         }
         profile = Object.assign(profileFromFields(Object.assign({ mode: 'xray' }, fields)), overrides);
         profile.id = p.id || '';
@@ -1302,6 +1344,7 @@ $('new').onclick = () => {
 // Saving from the editor uses the Remarks field as the profile name.
 $('save').onclick = async () => {
   if (state !== 'idle' || !editorOpen) return;
+  if (!validSessionSettings()) return;
   const p = buildProfile();
   if (!p.name) {
     $('name').focus();
@@ -1442,6 +1485,7 @@ $('exportSave').onclick = () => {
 
 async function exportProfile() {
   if (!editorOpen) return;
+  if (!validSessionSettings()) return;
   const p = buildProfile();
   p.name = p.name || suggestName(p);
   let link = '';
@@ -1461,6 +1505,7 @@ async function exportProfile() {
 
 $('shareServer').onclick = async () => {
   if (!editorOpen) return;
+  if (!validSessionSettings()) return;
   const p = buildProfile();
   try {
     const reply = await api('export', p);
@@ -1840,6 +1885,12 @@ $('trNameRow').onclick = () =>
     if (value === 'mkcp' && !draft.headerType) draft.headerType = 'none';
     renderSummary();
   });
+$('sessionModeRow').onclick = () =>
+  openPicker('Session mode', SESSION_MODES, draft.sessionMode, (value) => {
+    draft.sessionMode = value;
+    renderSummary();
+  });
+$('bond').onchange = renderSummary;
 $('dnsTunnelRow').onclick = () =>
   openPicker('SlowDNS / Slipstream', DNS_TUNNELS, draft.dnsTunnel, (value) => {
     const previous = draft.dnsTunnel;

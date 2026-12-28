@@ -63,8 +63,9 @@ var (
 )
 
 type Server struct {
-	Sessions []string // legacy CLI
-	Lanes    []Dial
+	Sessions   []string // legacy CLI
+	RoundRobin bool     // rotate the first choice without reordering by load
+	Lanes      []Dial
 	// LiveLanes snapshots ready sessions for a new connection only.
 	LiveLanes func() []Lane
 	// UDPLanes is nil for TCP-only profiles and fixed forwarders.
@@ -201,8 +202,7 @@ func (s *Server) handle(ctx context.Context, c net.Conn, lanes []Lane, target st
 	ctx = context.WithValue(ctx, priorityKey{}, priority)
 	// Increment once per application stream, even when other goroutines
 	// are failing over concurrently; never retry after forwarding bytes.
-	start := int((s.next.Add(1) - 1) % uint64(len(lanes)))
-	ordered := rankFor(lanes, start, priority)
+	ordered := s.orderLanes(lanes, priority)
 	if target != "" {
 		// Internal fixed-destination bridge of a local engine: plain relay.
 		upstream, _ := dialLanes(ctx, ordered, addr)
@@ -283,6 +283,16 @@ func scoreLane(l Lane, priority bool) int64 {
 		}
 	}
 	return score
+}
+
+func (s *Server) orderLanes(lanes []Lane, priority bool) []Lane {
+	start := int((s.next.Add(1) - 1) % uint64(len(lanes)))
+	if s.RoundRobin {
+		ordered := make([]Lane, 0, len(lanes))
+		ordered = append(ordered, lanes[start:]...)
+		return append(ordered, lanes[:start]...)
+	}
+	return rankFor(lanes, start, priority)
 }
 
 // rank orders the lanes for one stream: least congested first by laneScore,

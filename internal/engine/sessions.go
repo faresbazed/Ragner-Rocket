@@ -481,23 +481,24 @@ func (r *Run) SetAutoPing(on bool) {
 	}
 }
 
-// A slot gets its own copy of the plan. With a single SlowDNS resolver (or
-// Slipstream) sessions rotate across the resolver list; with two or more
-// SlowDNS resolvers every session pools all of them inside its dnstt-client,
-// or, when bonding is on, stripes one stream across one instance per
-// resolver.
+// Adaptive SlowDNS pools or bonds all resolvers. TunnelKit and Slipstream
+// assign each session a single resolver, wrapping around the list.
 func (q plan) forSession(index int) (plan, string) {
 	if len(q.resolvers) == 0 {
 		return q, ""
 	}
-	if q.dns && len(q.resolvers) > 1 {
+	if q.dns && q.SessionMode != tunnelKitMode && len(q.resolvers) > 1 {
 		q.Resolver, q.resolverFlag = q.resolvers[0].address, q.resolvers[0].flag
 		if q.bond {
 			return q, fmt.Sprintf("%s +%d bonded", q.resolvers[0].display(), len(q.resolvers)-1)
 		}
 		return q, fmt.Sprintf("%s +%d", q.resolvers[0].display(), len(q.resolvers)-1)
 	}
-	v := q.resolvers[index%len(q.resolvers)]
+	i := index % len(q.resolvers)
+	v := q.resolvers[i]
+	if q.dns {
+		q.resolvers = q.resolvers[i : i+1]
+	}
 	q.Resolver, q.resolverFlag = v.address, v.flag
 	return q, v.display()
 }
@@ -521,6 +522,11 @@ func (r *Run) startSessions(q plan, certPath string) error {
 	// demand, or as soon as this one fails, instead of making startup wait
 	// for every server handshake.
 	r.wake(r.lanes[0])
+	if q.dns && q.SessionMode == tunnelKitMode {
+		for _, lane := range r.lanes[1:] {
+			r.wake(lane)
+		}
+	}
 	var firstError error
 	reported := 0
 	for {

@@ -187,11 +187,15 @@ func TestDNSTunnels(t *testing.T) {
 	if os.Getenv("RAGNAR_TEST_DNS") == "" {
 		t.Skip("optional loopback test using dnstt, slipstream and Xray binaries")
 	}
-	for _, mode := range []string{"slowdns", "slipstream"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, name := range []string{"slowdns", "slowdns-tunnelkit", "slipstream"} {
+		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
-			p := Profile{Port: freePort(t), Mode: mode, Sessions: 2}
+			p := Profile{Port: freePort(t), Mode: name, Sessions: 2}
+			if name == "slowdns-tunnelkit" {
+				p.Mode, p.SessionMode = "slowdns", "tunnelkit"
+				p.KCPWindow, p.QNameLimit, p.EDNSSize = 256, 190, 1232
+			}
 			link, calls := vlessServer(t)
 			u, _ := url.Parse(link)
 			addr := tunnelBackend(t, ctx, &p, u.Host)
@@ -199,6 +203,16 @@ func TestDNSTunnels(t *testing.T) {
 			r, err := Start(ctx, p)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if p.SessionMode == "tunnelkit" {
+				deadline := time.Now().Add(5 * time.Second)
+				for r.Stats().Online < p.Sessions && time.Now().Before(deadline) {
+					time.Sleep(10 * time.Millisecond)
+				}
+				if stats := r.Stats(); stats.Online != p.Sessions {
+					r.Close()
+					t.Fatalf("sessions did not start before traffic: %+v", stats)
+				}
 			}
 			c := dial(t, p.Port, u.Host)
 			io.WriteString(c, "GET / HTTP/1.0\r\n\r\n")

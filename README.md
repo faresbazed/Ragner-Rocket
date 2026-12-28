@@ -41,7 +41,14 @@ In VPN mode, the adapter intercepts TCP and UDP DNS on port 53, including querie
 
 ## Sessions and latency
 
-Choose **Sessions** before connecting, up to 32. **Width follows traffic:** the first connection starts with one session, and more sessions join as parallel streams need them, up to the chosen number. This keeps connect time short and avoids paying for idle server logins, while using multiple congestion windows when the app is busy. For SlowDNS, each session runs its own DNSTT process; SSH-over-SlowDNS also logs in to SSH, while Xray over SlowDNS connects directly with no SSH login and gets its own Xray process.
+Choose **Sessions** before connecting, up to 32. For SlowDNS with SSH or Xray, select **Session mode** in the profile editor:
+
+- **Adaptive** (default for existing and new profiles) adds sessions on demand and prefers less congested sessions. Resolver pooling and optional bonding work in this mode.
+- **TunnelKit** starts all chosen sessions immediately and rotates new connections across them. Each session uses one resolver in list order, wrapping back to the first. For example, four sessions with two resolvers use A, B, A, B. Each session reconnects independently. Starting more sessions uses more memory, data and battery. This mode does not bond resolvers or split a single download across sessions.
+
+TunnelKit defaults to a fixed **KCP window** of 512 packets (32–4096), a **QNAME limit** of 255 bytes (minimum depends on domain length), and **EDNS** of 0 (client default of 4096 bytes; manual range 512–4096). Use a full profile backup to transfer these settings; a protocol link alone does not include them.
+
+**Adaptive mode:** the first connection starts with one session, and more sessions join as parallel streams need them, up to the chosen number. This keeps connect time short and avoids paying for idle server logins, while using multiple congestion windows when the app is busy. For SlowDNS, each session runs its own DNSTT process; SSH-over-SlowDNS also logs in to SSH, while Xray over SlowDNS connects directly with no SSH login and gets its own Xray process.
 
 New connections take the least congested online session: active stream count first, then recent throughput, last measured ping and any recent dial failure break ties. A lane carrying a bulk transfer or with a multi-second ping is therefore avoided by new streams while healthy siblings take them. If the best session has not answered after about 1.2 seconds, the next session is tried in parallel and the first connection to succeed wins. A session that drops a stream gets an immediate health check instead of waiting for the scheduled probe. While a session is moving real traffic its scheduled health and auto-ping probes are paused, and a probe that times out while bytes are still flowing is treated as a slow tunnel rather than a dead session. If an engine exits, an SSH login drops, or two consecutive transport checks fail while idle, only that session reconnects and a standby session takes over its share. Retries start after about half a second and back off to at most 15 seconds. A minute of stable service resets the delay.
 

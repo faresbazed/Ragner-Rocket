@@ -83,3 +83,39 @@ func TestSlowDNSStillRequiresSSH(t *testing.T) {
 		t.Fatalf("the startLane helper must not treat SSH SlowDNS as direct: %s", got)
 	}
 }
+
+func TestSlowDNSSessionModes(t *testing.T) {
+	p := slowDNSProfile("slowdns-xray")
+	p.Sessions, p.Resolver = 3, "192.0.2.1:53,https://resolver.example/dns-query"
+	p.Bond = true
+	q, err := prepare(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lane, _ := q.forSession(1); !lane.bond || len(lane.resolvers) != 2 {
+		t.Fatal("legacy profile lost bonded resolver list")
+	}
+	p.SessionMode = "tunnelkit"
+	p.KCPWindow, p.QNameLimit, p.EDNSSize = 128, 180, 1232
+	q, err = prepare(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, expected := range []string{"-udp 192.0.2.1:53", "-doh https://resolver.example/dns-query", "-udp 192.0.2.1:53"} {
+		lane, _ := q.forSession(i)
+		args := strings.Join(lane.slowDNSArgs(1234), " ")
+		if lane.bond || !strings.HasPrefix(args, expected+" -kcp-window 128 -kcp-min-window 128 -qname-limit 180 -edns-size 1232 -pubkey ") {
+			t.Fatalf("wrong resolver or tuning for session %d: %s", i+1, args)
+		}
+	}
+	for _, change := range []func(*Profile){
+		func(p *Profile) { p.SessionMode = "other" }, func(p *Profile) { p.KCPWindow = 4097 },
+		func(p *Profile) { p.QNameLimit = 110 }, func(p *Profile) { p.EDNSSize = 511 },
+	} {
+		invalid := p
+		change(&invalid)
+		if _, err := prepare(invalid); err == nil {
+			t.Error("invalid SlowDNS tuning accepted")
+		}
+	}
+}

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -91,6 +92,15 @@ def main():
     out.parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        # CI only stages the pinned Xray and Slipstream binaries. Build the
+        # matching DNS client in scratch space when the staged one is stale.
+        dns_engines = args.engines
+        if any(not (args.engines / abi / 'libdnstt.so').is_file() or
+               b'qname-limit' not in (args.engines / abi / 'libdnstt.so').read_bytes()
+               for abi in TARGETS):
+            dns_engines = work / 'dns-engines'
+            run(sys.executable, ROOT / 'scripts/android_engines.py', '--dnstt-only',
+                '--ndk', args.ndk, '--out', dns_engines)
         assets = work / 'assets'
         shutil.copytree(ROOT / 'internal/desktop/ui', assets / 'ui')
         shutil.copytree(args.engines / 'notices', assets / 'notices')
@@ -103,7 +113,8 @@ def main():
                 build_bridge(args.ndk, abi, path / 'librocket.so')
                 for lib in ('rocket', 'xray', 'dnstt', 'slipstream'):
                     name = 'lib' + lib + '.so'
-                    src = (path if lib == 'rocket' else args.engines / abi) / name
+                    engines = dns_engines if lib == 'dnstt' else args.engines
+                    src = (path if lib == 'rocket' else engines / abi) / name
                     output.write(src, 'lib/' + abi + '/' + name)
         sign(work, args.bt, apk, out, args.keystore, args.password)
 

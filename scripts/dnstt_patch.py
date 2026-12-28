@@ -348,13 +348,20 @@ func (p *poolPacketConn) SetWriteDeadline(time.Time) error { return nil }
 
 
 def patch_client_main(text):
+    text = _sub_once(text, 'capacity := 255', 'capacity := qnameLimit', 'QNAME budget')
+    # Preserve the upstream 80-byte floor for adaptive profiles. A manual
+    # cap may go lower, but never below KCP's minimum SetMtu accepts.
+    text = _sub_once(text, 'if mtu < 80 {',
+                     'if mtu < 50 || (kcpWindowMax != kcpWindowMin && mtu < 80) {', 'KCP MTU floor')
     text = _sub_once(
         text,
         r'\tflag\.StringVar\(&udpAddr, "udp", "", "address of UDP DNS resolver"\)\n',
         '\tflag.StringVar(&udpAddr, "udp", "", "address of UDP DNS resolver")\n'
         '\tflag.IntVar(&kcpWindowMax, "kcp-window", 512, "largest adaptive KCP window in packets; 0 keeps the upstream 64")\n'
-        '\tflag.IntVar(&kcpWindowMin, "kcp-min-window", 64, "smallest adaptive KCP window in packets")\n',
-        'KCP window flags',
+        '\tflag.IntVar(&kcpWindowMin, "kcp-min-window", 64, "smallest adaptive KCP window in packets")\n'
+        '\tflag.IntVar(&qnameLimit, "qname-limit", 255, "maximum encoded DNS name size in bytes")\n'
+        '\tflag.IntVar(&ednsSize, "edns-size", 4096, "EDNS UDP payload size")\n',
+        'SlowDNS tuning flags',
     )
     text = _sub_once(
         text,
@@ -364,6 +371,8 @@ def patch_client_main(text):
         'var (\n'
         '\tkcpWindowMin = 64\n'
         '\tkcpWindowMax = 512\n'
+        '\tqnameLimit = 255\n'
+        '\tednsSize = 4096\n'
         ')\n\n' + m.group(1),
         'KCP window variables',
     )
@@ -393,6 +402,7 @@ def patch_client_main(text):
         '\tif minWindow <= 0 || minWindow > maxWindow {\n'
         '\t\tminWindow = maxWindow\n'
         '\t}\n'
+        '\twindow = maxWindow\n'
         '\tif maxWindow > minWindow {\n'
         '\t\t// Start low: a rate-limited resolver answers slowly, and starting\n'
         '\t\t// mid-window overfills its queue before the first RTT sample.\n'
@@ -525,6 +535,10 @@ def apply(root):
     consts = root / 'turbotunnel/consts.go'
     main = root / 'dnstt-client/main.go'
     consts.write_text(patch_consts(consts.read_text(encoding='utf-8')), encoding='utf-8')
+    dns = root / 'dnstt-client/dns.go'
+    wire = _sub_once(dns.read_text(encoding='utf-8'), 'Class: 4096,',
+                     'Class: uint16(ednsSize),', 'EDNS payload size')
+    dns.write_text(wire, encoding='utf-8')
     source = main.read_text(encoding='utf-8')
     source = patch_imports(source)
     main.write_text(patch_client_main(source), encoding='utf-8')

@@ -21,6 +21,8 @@ import (
 	"github.com/faresbazed/Ragner-Rocket/internal/aggregate"
 )
 
+const tunnelKitMode = "tunnelkit"
+
 type Profile struct {
 	Name     string `json:"name"`
 	Mode     string `json:"mode"`
@@ -32,6 +34,11 @@ type Profile struct {
 	Pubkey   string `json:"pubkey"`
 	Resolver string `json:"resolver"`
 	Cert     string `json:"cert"`
+	// Empty selects the original adaptive SlowDNS behavior for older profiles.
+	SessionMode string `json:"sessionMode,omitempty"`
+	KCPWindow   int    `json:"kcpWindow,omitempty"`
+	QNameLimit  int    `json:"qnameLimit,omitempty"`
+	EDNSSize    int    `json:"ednsSize,omitempty"`
 	// Bond stripes one stream across every SlowDNS resolver with the
 	// server's ragnar-bond daemon. Off by default: a single resolver
 	// never pays for it, and an un-upgraded server falls back to the
@@ -284,9 +291,34 @@ func prepare(p Profile) (plan, error) {
 			if e != nil || len(b) != 32 {
 				return q, errors.New("enter the 64 hex digits of the SlowDNS public key")
 			}
-			// Bonding needs at least two independent resolvers; with
-			// one resolver the pool bypasses it with zero overhead.
-			q.bond = p.Bond && len(q.resolvers) >= 2
+			switch p.SessionMode {
+			case "", "adaptive":
+				q.bond = p.Bond && len(q.resolvers) >= 2
+			case tunnelKitMode:
+				if q.KCPWindow == 0 {
+					q.KCPWindow = 512
+				}
+				if q.QNameLimit == 0 {
+					q.QNameLimit = 255
+				}
+				if q.KCPWindow < 32 || q.KCPWindow > 4096 {
+					return q, errors.New("choose a KCP window from 32 to 4096 packets")
+				}
+				// KCP needs at least 50 bytes, plus 13 bytes of framing. After
+				// base32 and label prefixes that takes 103 bytes before the zone.
+				minName := 103 + len(q.NS) + 2
+				if minName > 255 {
+					return q, errors.New("the SlowDNS domain is too long for a DNS query")
+				}
+				if q.QNameLimit < minName || q.QNameLimit > 255 {
+					return q, fmt.Errorf("choose a QNAME limit from %d to 255 bytes for this domain", minName)
+				}
+				if q.EDNSSize != 0 && (q.EDNSSize < 512 || q.EDNSSize > 4096) {
+					return q, errors.New("choose 0 for automatic EDNS or 512 to 4096 bytes")
+				}
+			default:
+				return q, errors.New("choose Adaptive or TunnelKit for SlowDNS sessions")
+			}
 		} else {
 			der, err := base64.StdEncoding.DecodeString(strings.TrimSpace(p.Cert))
 			if block, _ := pem.Decode([]byte(p.Cert)); block != nil && block.Type == "CERTIFICATE" {
@@ -386,6 +418,7 @@ func Start(ctx context.Context, p Profile) (*Run, error) {
 		r.Close()
 		return nil, err
 	}
+	r.server.RoundRobin = q.dns && q.SessionMode == tunnelKitMode
 	r.server.LiveLanes = r.liveLanes
 	if q.allowsUDP() {
 		r.server.UDPLanes = r.liveUDPLanes
@@ -441,6 +474,19 @@ func resolverArgs(q plan) []string {
 	return args
 }
 
+func (q plan) slowDNSArgs(port int) []string {
+	args := resolverArgs(q)
+	if q.SessionMode == tunnelKitMode {
+		window := strconv.Itoa(q.KCPWindow)
+		args = append(args, "-kcp-window", window, "-kcp-min-window", window,
+			"-qname-limit", strconv.Itoa(q.QNameLimit))
+		if q.EDNSSize > 0 {
+			args = append(args, "-edns-size", strconv.Itoa(q.EDNSSize))
+		}
+	}
+	return append(args, "-pubkey", q.Pubkey, q.NS, local(port))
+}
+
 func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string, noBond *atomic.Bool) (aggregate.Dial, error) {
 	dial := aggregate.Dial(aggregate.Direct)
 	var endpoint string
@@ -456,7 +502,7 @@ func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string,
 			}
 			if err == nil && lanes == nil {
 				endpoint, err = r.launch(ctx, "dnstt-client", func(port int) ([]string, []byte) {
-					return append(resolverArgs(q), "-pubkey", q.Pubkey, q.NS, local(port)), nil
+					return q.slowDNSArgs(port), nil
 				}, false)
 			}
 		} else {
