@@ -1,0 +1,154 @@
+// Package rocketquic carries QUIC datagrams over DNSTT's smaller DNS records.
+package rocketquic
+
+import (
+	"context"
+	"encoding/binary"
+	"io"
+	"net"
+	"sync/atomic"
+	"time"
+
+	"github.com/quic-go/quic-go"
+)
+
+const Protocol = "ragnar-dnstt/1"
+const header = 6
+const maxDatagram = 1500
+const maxParts = 32
+
+func Config() *quic.Config {
+	return &quic.Config{InitialPacketSize: 1200, DisablePathMTUDiscovery: true, HandshakeIdleTimeout: 20 * time.Second, MaxIdleTimeout: 90 * time.Second, KeepAlivePeriod: 25 * time.Second, MaxIncomingUniStreams: -1}
+}
+
+type id struct {
+	addr string
+	seq  uint32
+}
+type assembly struct {
+	parts            [maxParts][]byte
+	total, got, size int
+	started          time.Time
+}
+type packets struct {
+	net.PacketConn
+	payload int
+	seq     atomic.Uint32
+	// The QUIC transport has one read loop per packet socket.
+	partial map[id]*assembly
+	sweep   time.Time
+}
+
+func Wrap(conn net.PacketConn, mtu int) net.PacketConn {
+	return &packets{PacketConn: conn, payload: mtu - header, partial: make(map[id]*assembly)}
+}
+func (p *packets) WriteTo(b []byte, a net.Addr) (int, error) {
+	if p.payload < 1 || len(b) > maxDatagram {
+		return 0, io.ErrShortBuffer
+	}
+	count := (len(b) + p.payload - 1) / p.payload
+	if count > maxParts {
+		return 0, io.ErrShortBuffer
+	}
+	seq := p.seq.Add(1)
+	for i := 0; i < count; i++ {
+		chunk := b[i*p.payload : min(len(b), (i+1)*p.payload)]
+		pkt := make([]byte, header+len(chunk))
+		binary.BigEndian.PutUint32(pkt, seq)
+		pkt[4] = byte(i)
+		pkt[5] = byte(count)
+		copy(pkt[header:], chunk)
+		if _, err := p.PacketConn.WriteTo(pkt, a); err != nil {
+			return 0, err
+		}
+	}
+	return len(b), nil
+}
+func (p *packets) ReadFrom(dst []byte) (int, net.Addr, error) {
+	var buf [maxDatagram + header]byte
+	for {
+		n, addr, err := p.PacketConn.ReadFrom(buf[:])
+		if err != nil {
+			return 0, nil, err
+		}
+		if n <= header {
+			continue
+		}
+		ix, total := int(buf[4]), int(buf[5])
+		if total > maxParts || ix >= total {
+			continue
+		}
+		if total == 1 {
+			return copy(dst, buf[header:n]), addr, nil
+		}
+		now := time.Now()
+		if now.After(p.sweep) {
+			for k, v := range p.partial {
+				if now.Sub(v.started) > 10*time.Second {
+					delete(p.partial, k)
+				}
+			}
+			p.sweep = now.Add(time.Second)
+		}
+		k := id{addr.String(), binary.BigEndian.Uint32(buf[:])}
+		item := p.partial[k]
+		if item == nil {
+			if len(p.partial) >= 1024 {
+				continue
+			}
+			item = &assembly{total: total, started: now}
+			p.partial[k] = item
+		}
+		if item.total != total || item.parts[ix] != nil {
+			continue
+		}
+		item.size += n - header
+		if item.size > maxDatagram {
+			delete(p.partial, k)
+			continue
+		}
+		item.parts[ix] = append([]byte(nil), buf[header:n]...)
+		item.got++
+		if item.got == total {
+			delete(p.partial, k)
+			used := 0
+			for _, chunk := range item.parts[:total] {
+				used += copy(dst[used:], chunk)
+			}
+			return used, addr, nil
+		}
+	}
+}
+
+// This socket is dedicated to one QUIC transport, which sets an immediate
+// read deadline on shutdown. The underlying DNSTT queue lacks deadlines.
+func (p *packets) SetReadDeadline(t time.Time) error {
+	if !t.IsZero() && !t.After(time.Now()) {
+		return p.Close()
+	}
+	return nil
+}
+
+func Relay(ctx context.Context, tcp *net.TCPConn, stream *quic.Stream) {
+	defer tcp.Close()
+	defer stream.CancelRead(0)
+	stop := context.AfterFunc(ctx, func() { tcp.Close() })
+	defer stop()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, err := io.Copy(stream, tcp)
+		if err != nil {
+			stream.CancelWrite(1)
+		} else {
+			stream.Close()
+		}
+	}()
+	_, err := io.Copy(tcp, stream)
+	if err != nil {
+		tcp.Close()
+	} else {
+		tcp.CloseWrite()
+	}
+	<-done
+}

@@ -14,3 +14,5 @@ func seal(data []byte, protect bool) ([]byte, error) {
 	return nil, errors.New("Saving profiles requires Windows")
 }
 func ShowError(s string) { fmt.Println(s) }
+
+func openVPN(bool) error { return errors.New("OpenVPN Connect requires Windows or Android") }

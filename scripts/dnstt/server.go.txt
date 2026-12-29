@@ -1,0 +1,51 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"flag"
+	"github.com/quic-go/quic-go"
+	"net"
+	"time"
+	"www.bamsoftware.com/git/dnstt.git/rocketquic"
+)
+
+var quicCert = flag.String("quic-cert", "", "serve Ragnar QUIC using this certificate instead of KCP/Noise")
+var quicKey = flag.String("quic-key", "", "TLS private key for Ragnar QUIC")
+
+func serveQUIC(pc net.PacketConn, mtu int, target string) error {
+	cert, err := tls.LoadX509KeyPair(*quicCert, *quicKey)
+	if err != nil {
+		return err
+	}
+	ln, err := quic.Listen(rocketquic.Wrap(pc, mtu), &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{rocketquic.Protocol}, MinVersion: tls.VersionTLS13}, rocketquic.Config())
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+	for {
+		conn, err := ln.Accept(context.Background())
+		if err != nil {
+			return err
+		}
+		go func() {
+			defer conn.CloseWithError(0, "")
+			for {
+				stream, e := conn.AcceptStream(conn.Context())
+				if e != nil {
+					return
+				}
+				go func() {
+					dialer := net.Dialer{Timeout: 15 * time.Second}
+					c, e := dialer.DialContext(conn.Context(), "tcp", target)
+					if e != nil {
+						stream.CancelRead(1)
+						stream.CancelWrite(1)
+						return
+					}
+					rocketquic.Relay(conn.Context(), c.(*net.TCPConn), stream)
+				}()
+			}
+		}()
+	}
+}

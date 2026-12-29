@@ -164,10 +164,7 @@ func (r *laneRun) observeKCPFor(cell *kcpCell, line string) {
 // dnstt-client: every instance carries exactly one DNS path so the
 // lanes stay independent.
 func resolverArgsFor(res resolver) []string {
-	if res.flag == "-doh" {
-		return []string{"-doh", res.address}
-	}
-	return []string{"-udp", res.address}
+	return []string{res.flag, res.address}
 }
 
 // bondLabels names the resolvers for the session statistics.
@@ -196,19 +193,21 @@ func (r *laneRun) openBondLanes(ctx context.Context, q plan, noBond *atomic.Bool
 		}
 	}()
 	launch := func(i int, ring *ring) (string, error) {
-		args := append(resolverArgsFor(resolvers[i]), "-pubkey", q.Pubkey, q.NS, "")
+		lane := q
+		lane.resolvers = resolvers[i : i+1]
 		return r.launchRing(instanceCtx, "dnstt-client", func(port int) ([]string, []byte) {
-			args[len(args)-1] = local(port)
-			return args, nil
+			return lane.slowDNSArgs(port), nil
 		}, false, ring)
 	}
 	cells := make([]*kcpCell, len(resolvers))
+	stats := newDNSStats(resolvers, true)
+	r.dnsStats = stats
 	rings := make([]*ring, len(resolvers))
 	for i := range resolvers {
 		cells[i] = &kcpCell{}
 		cell := cells[i]
 		rings[i] = &ring{}
-		rings[i].onLine = func(line string) { r.observeKCPFor(cell, line) }
+		rings[i].onLine = func(line string) { stats.observe(line, i); r.observeKCPFor(cell, line) }
 	}
 	collector := newBondCollector(bondLabels(resolvers), cells)
 	// Instance 0 doubles as the support probe: its lane is the one that

@@ -851,6 +851,8 @@ details[open] .block {
 }
 .bondChip {
   display: inline-flex;
+  max-width: 100%;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   padding: 3px 8px;
@@ -1934,8 +1936,8 @@ details.advanced summary span {
   overflow: hidden;
 }
 .tab {
-  flex: 1 1 50%;
-  width: 50%;
+  flex: 1 1 0;
+  padding-inline: 2px;
   min-width: 0;
   height: 38px;
   border-radius: 9px;
@@ -2182,3 +2184,10 @@ details.advanced summary span {
     padding-right: 14px;
   }
 }
+
+#dnsSettings summary { cursor: pointer; color: var(--text); }
+#dnsSettings summary::after { content: '+'; margin-left: auto; }
+#dnsSettings[open] summary::after { content: '−'; }
+#dnsSettings summary::-webkit-details-marker { display: none; }
+#dnsSettings > .row, #sessionTuning .row { border-top: 1px solid var(--line); }
+#openvpnPanel .hint, #sessionTuning .hint { padding: 0 12px 10px; }

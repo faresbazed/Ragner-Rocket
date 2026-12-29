@@ -121,6 +121,7 @@ def package(cache):
                         for member, target in targets.items():
                             add(target, source.read(member))
             add('dnstt-client.exe', patched_dnstt(cache))
+            add('LICENSE-quic-go.txt', (ROOT / 'scripts/dnstt/LICENSE-quic-go.txt').read_bytes())
             add('ENGINE-SOURCES.txt', (ROOT / 'docs/engines.md').read_text(encoding='utf-8').encode())
         archive.replace(OUT)
     print('Created', OUT, OUT.stat().st_size, 'bytes')

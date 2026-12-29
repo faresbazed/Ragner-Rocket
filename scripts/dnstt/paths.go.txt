@@ -1,0 +1,167 @@
+package main
+
+import (
+	"encoding/binary"
+	"log"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Correlate the DNS ID and question. A 16-bit ID alone collides regularly
+// under load. Bound the lifetime and size even if a resolver stops answering.
+type pendingQuery struct {
+	sent time.Time
+	size int
+}
+type pathHealth struct {
+	mu                                 sync.Mutex
+	pending                            map[string]pendingQuery
+	rtt, baseline, loss, throughput    float64
+	bytes, samples, size, good, misses int
+}
+
+func question(b []byte) string {
+	if len(b) < 17 || binary.BigEndian.Uint16(b[4:]) != 1 {
+		return ""
+	}
+	for i := 12; i < len(b); {
+		n := int(b[i])
+		i++
+		if n > 63 || i+n > len(b) {
+			return ""
+		}
+		if n == 0 {
+			return string(b[:2]) + strings.ToLower(string(b[12:i]))
+		}
+		i += n
+	}
+	return ""
+}
+func (r *poolResolver) start(key string, now time.Time) int {
+	h := &r.health
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.pending == nil {
+		h.pending = make(map[string]pendingQuery)
+		h.size = ednsSize
+		if autoEDNS {
+			h.size = 1232
+		}
+	}
+	if key != "" && len(h.pending) < 4096 {
+		if _, exists := h.pending[key]; !exists {
+			r.inflight.Add(1)
+		}
+		h.pending[key] = pendingQuery{now, h.size}
+	}
+	return h.size
+}
+func (h *pathHealth) finish(q pendingQuery, now time.Time, n int, flags uint16) {
+	h.samples++
+	h.loss *= 0.9375
+	if n == 0 || flags&0x020f != 0 {
+		h.loss += 0.0625
+		if h.rtt == 0 {
+			h.loss = 1
+		}
+		if autoEDNS && q.size == h.size {
+			h.good = 0
+			h.misses++
+			// Truncation or FORMERR may mean the server requires a larger size.
+			if flags&0x0200 != 0 || flags&15 == 1 {
+				h.size = 4096
+				h.misses = 0
+			} else if (h.misses >= 4 || h.loss > 0.2 && h.samples >= 8) && h.size > 1232 {
+				h.size = 1232
+				h.misses = 0
+			}
+		}
+		return
+	}
+	ms := max(1.0, float64(now.Sub(q.sent))/float64(time.Millisecond))
+	if h.rtt == 0 {
+		h.loss = 0
+		h.rtt = ms
+		h.baseline = ms
+	}
+	h.rtt += 0.125 * (ms - h.rtt)
+	h.baseline = min(ms, h.baseline*1.001)
+	h.bytes += n
+	if autoEDNS && q.size == h.size {
+		h.misses = 0
+		h.good++
+		// Only try a larger advertisement on replies that approach the ceiling.
+		if h.good >= 16 && n >= h.size-96 && h.loss < 0.04 {
+			h.size = 4096
+			h.good = 0
+		}
+	}
+}
+func (r *poolResolver) answer(key string, now time.Time, n int, flags uint16) {
+	h := &r.health
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if q, ok := h.pending[key]; ok {
+		delete(h.pending, key)
+		r.inflight.Add(-1)
+		h.finish(q, now, n, flags)
+	}
+}
+func (p *poolPacketConn) report() {
+	defer p.wg.Done()
+	last := time.Now()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-p.closed:
+			return
+		case now := <-ticker.C:
+			for i, r := range p.resolvers {
+				h := &r.health
+				h.mu.Lock()
+				for key, q := range h.pending {
+					if now.Sub(q.sent) >= 4*time.Second {
+						delete(h.pending, key)
+						r.inflight.Add(-1)
+						h.finish(q, now, 0, 0)
+					}
+				}
+				rate := int(float64(h.bytes) / now.Sub(last).Seconds())
+				h.bytes = 0
+				h.throughput = 0.75*h.throughput + 0.25*float64(rate)
+				delay := max(1.0, h.rtt)
+				if h.rtt == 0 {
+					delay = 100
+				}
+				// Lower is better. Throughput is deliberately bounded to avoid starving
+				// idle paths. Even a silent path will be sampled again by pick.
+				cost := delay * (1 + 8*h.loss) / (1 + min(1.0, h.throughput/65536))
+				r.cost.Store(int64(max(1.0, cost)))
+				busy := h.loss >= 0.1 || h.rtt > 2*h.baseline
+				ms, loss, size, samples := int(h.rtt), int(h.loss*100+0.5), h.size, h.samples
+				h.mu.Unlock()
+				if size != 0 && reportDNS {
+					log.Printf("rocket-dns %d %d %d %d %d %t %d", i, ms, loss, rate, size, busy, samples)
+				}
+			}
+			last = now
+		}
+	}
+}
+
+// All queries produced by DNSPacketConn end in the 11-byte empty OPT RR.
+func (r *poolResolver) writeQuery(b []byte) error {
+	key := question(b)
+	size := r.start(key, time.Now())
+	if autoEDNS && len(b) >= 11 && binary.BigEndian.Uint16(b[len(b)-10:]) == 41 {
+		b = append([]byte(nil), b...)
+		binary.BigEndian.PutUint16(b[len(b)-8:], uint16(size))
+	}
+	_, err := r.conn.WriteTo(b, r.addr)
+	if err != nil {
+		r.answer(key, time.Now(), 0, 0)
+	}
+	return err
+}

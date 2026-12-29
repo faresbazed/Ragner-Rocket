@@ -71,6 +71,16 @@
           <div class="tabs" role="tablist" aria-label="Configuration family">
             <button type="button" class="tab" id="tabXray" role="tab" aria-selected="true" aria-controls="configList">Xray</button>
             <button type="button" class="tab" id="tabSsh" role="tab" aria-selected="false" aria-controls="configList">SSH</button>
+            <button type="button" class="tab" id="tabOpenVPN" role="tab" aria-selected="false" aria-controls="openvpnPanel">OpenVPN</button>
+          </div>
+          <div id="openvpnPanel" class="group" hidden>
+            <div class="row stack">
+              <strong>OpenVPN Connect</strong>
+              <p class="hint">Select a .ovpn file to import, or open the installed client to use an existing profile. OpenVPN Connect manages credentials, connection status and disconnect.</p>
+            </div>
+            <button class="row linkRow" type="button" id="importOpenVPN"><span class="rowLabel"><i data-icon="folder-open"></i>Import .ovpn file</span><i data-icon="chevron-right"></i></button>
+            <button class="row linkRow" type="button" id="openOpenVPN">Open OpenVPN Connect<i data-icon="chevron-right"></i></button>
+            <p class="hint" id="openvpnHint" hidden>Disconnect Ragnar before opening another VPN.</p>
           </div>
           <div id="tabEmpty" class="tabEmpty" hidden>
             <img src="mark.png" alt="" class="emptyMark" />
@@ -259,10 +269,28 @@
                     <label for="resolver">Resolvers</label>
                     <input id="resolver" spellcheck="false" placeholder="IP:port, comma separated" />
                   </div>
+                  <button type="button" class="row linkRow" id="resolverTypeRow" hidden>
+                    <span class="rowLabel">DNS transport</span>
+                    <span class="rowValue"><span id="resolverTypeValue">Automatic</span><i data-icon="chevron-right"></i></span>
+                  </button>
                   <button type="button" class="row linkRow" id="sessionModeRow" hidden>
                     <span class="rowLabel">Session mode</span>
                     <span class="rowValue"><span id="sessionModeValue">Adaptive</span><i data-icon="chevron-right"></i></span>
                   </button>
+                  <details id="dnsSettings" hidden>
+                    <summary class="row">SlowDNS settings</summary>
+                    <div class="row switchRow" id="dnsQuicRow">
+                      <div><label for="dnsQuic">Ragnar QUIC · experimental</label><p class="hint">Replaces KCP. Requires a matching Ragnar QUIC server and its public certificate for this domain.</p></div>
+                      <label class="switch"><input type="checkbox" id="dnsQuic" /><span></span></label>
+                    </div>
+                    <div class="row switchRow" id="rankDnsRow">
+                      <div><label for="rankDns">Rank resolvers</label><p class="hint">Favor responsive resolvers with fewer timeouts and higher throughput. Requires multiple pooled resolvers.</p></div>
+                      <label class="switch"><input type="checkbox" id="rankDns" /><span></span></label>
+                    </div>
+                    <div class="row switchRow" id="autoEdnsRow">
+                      <div><label for="autoEdns">Automatic EDNS</label><p class="hint">Learn from DNS replies per resolver. Turn off to set a manual size.</p></div>
+                      <label class="switch"><input type="checkbox" id="autoEdns" /><span></span></label>
+                    </div>
                   <div id="sessionTuning" hidden>
                     <div class="row">
                       <label for="kcpWindow">KCP window</label>
@@ -272,14 +300,24 @@
                       <label for="qnameLimit">QNAME limit (bytes)</label>
                       <input type="number" inputmode="numeric" id="qnameLimit" min="105" max="255" value="255" required />
                     </div>
+                    <p class="hint">KCP: 32–4096 packets. Longer domains need a higher QNAME limit.</p>
+                  </div>
                     <div class="row">
                       <label for="ednsSize">EDNS (bytes)</label>
                       <input type="number" inputmode="numeric" id="ednsSize" min="0" max="4096" value="0" required />
                     </div>
-                    <div class="row stack">
-                      <p class="hint">KCP: 32–4096 packets. Longer domains need a higher QNAME limit. Set EDNS to 0 for the default or 512–4096 bytes.</p>
+                    <div class="row switchRow" id="adaptivePollRow">
+                      <div><label for="adaptivePoll">Adaptive polling</label><p class="hint">Check sooner after traffic, then back off toward the idle limit.</p></div>
+                      <label class="switch"><input type="checkbox" id="adaptivePoll" /><span></span></label>
                     </div>
-                  </div>
+                    <div class="row"><label for="pollMs">Initial poll (ms)</label><input type="number" id="pollMs" inputmode="numeric" value="500" min="20" max="1000" required /></div>
+                    <div class="row"><label for="pollMaxMs">Max idle poll (ms)</label><input type="number" id="pollMaxMs" inputmode="numeric" value="10000" min="20" max="10000" required /></div>
+                    <div class="row"><label for="pollBurst">Pending polls</label><input type="number" id="pollBurst" inputmode="numeric" value="16" min="1" max="64" required /></div>
+                    <div class="row stack">
+                      <p class="hint">Manual EDNS: 512–4096 bytes, or 0 for 4096. Quick polling sets 120 ms initially, 1000 ms idle and 16 pending polls. More frequent checks use more data and battery.</p>
+                      <div class="exportButtons"><button type="button" class="accent" id="quickPoll">Quick polling</button><button type="button" class="quiet" id="resetDNS">Reset settings</button></div>
+                    </div>
+                  </details>
                   <div class="row stack" id="bondHintRow" hidden>
                     <p class="hint" id="bondHint"></p>
                   </div>

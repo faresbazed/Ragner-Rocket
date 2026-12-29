@@ -1,6 +1,6 @@
 # Windows networking components
 
-Ragnar-Rocket invokes these unmodified Windows x64 programs in separate processes. The release package includes each program's license and this list of corresponding source code and build instructions in the same folder as the programs.
+Ragnar-Rocket invokes these Windows x64 programs in separate processes. The release package includes each program's license and this list of corresponding source code and build instructions in the same folder as the programs.
 
 | Component | Source and build files | License |
 | --- | --- | --- |
@@ -15,9 +15,9 @@ queues, the panel Turbo server's KCP no-delay settings (`SetNoDelay(1, 10, 2, 1)
 immediate ACKs and writes), an adaptive KCP window from 64 to 512 packets driven by
 the connection's smoothed RTT (starts at 128, doubles its step while the path is
 clean, and halves in one step when the SRTT more than doubles its baseline),
-2 MB smux streams in an 8 MB session and 64 DoH senders. `-udp` and `-doh` accept a
-comma-separated list (or both flags together): a single resolver keeps the stock
-single-socket path, while two or more resolvers are striped inside one client with
+2 MB smux streams in an 8 MB session and 64 DoH senders. `-udp`, `-dot` and `-doh` accept a
+comma-separated list and may be combined. DNS statistics enable per-resolver
+tracking even for one path. Two or more resolvers share one client with
 a per-resolver in-flight cap and exponential backoff, so one session uses every
 configured resolver. The stock client's 64-packet window capped every SlowDNS lane
 at 64 packets in flight per round trip against the server's Turbo window (2048
@@ -34,3 +34,25 @@ Run as administrator to create the temporary Wintun adapter; the app always conn
 If Slipstream cannot start because VCRUNTIME140.dll is missing, install the Microsoft Visual C++ x64 Redistributable: https://aka.ms/vs/17/release/vc_redist.x64.exe.
 
 Validate the adapter configuration and test sing-box startup without the TUN inbound or any changes to routes by setting RAGNAR_SINGBOX_CHECK to the path of the native sing-box 1.12.14 executable and running go test -count=1 ./internal/winvpn.
+
+
+## Experimental Ragnar QUIC
+
+The patch adds a matching client and server built on quic-go v0.59.0 (MIT; see `scripts/dnstt/LICENSE-quic-go.txt`). It fragments QUIC datagrams into smaller DNSTT records and reassembles them before QUIC processes them. A lost fragment can delay a whole datagram. Test with your own resolver before assuming any speed improvement. The QUIC stream transports TCP connections; it does not add application UDP forwarding.
+
+Build from the same clean `net2share/dnstt` v1.20260501.0 source archive pinned by `scripts/engines.py`. Use Go 1.26. Run from the Ragnar repository, replacing the example directory with the extracted tree. Apply the patch only once per fresh tree.
+
+```sh
+python3 scripts/dnstt_patch.py /path/to/dnstt-1.20260501.0
+cd /path/to/dnstt-1.20260501.0
+go test -mod=readonly ./dnstt-client ./dnstt-server
+go build -mod=readonly -buildvcs=false -o ragnar-dnstt-server ./dnstt-server
+```
+
+Use a separate delegated tunnel domain and listener routed to this server. For example, with an existing DNS forwarder on the same host and an authenticated TCP service on port 2222:
+
+```sh
+./ragnar-dnstt-server -udp 127.0.0.1:5300 -quic-cert server.pem -quic-key server.key tunnel.example.org 127.0.0.1:2222
+```
+
+Use a certificate with the tunnel domain in its DNS subject alternative names. Keep its private key on the server. In the app, enable **Ragnar QUIC**, set the tunnel domain and load the public server certificate. The client verifies TLS against the supplied certificate and domain. Keep the SSH or Xray account settings for the upstream service. Disable QUIC to use an ordinary DNSTT public key again. These instructions do not modify an existing panel or deploy a server.

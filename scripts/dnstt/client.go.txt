@@ -1,0 +1,51 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"flag"
+	"github.com/quic-go/quic-go"
+	"log"
+	"net"
+	"os"
+	"strings"
+	"www.bamsoftware.com/git/dnstt.git/rocketquic"
+)
+
+var quicCert = flag.String("quic-cert", "", "Ragnar QUIC server certificate (PEM); replaces KCP/Noise")
+
+func runQUIC(ln *net.TCPListener, pc net.PacketConn, remote net.Addr, mtu int) error {
+	data, err := os.ReadFile(*quicCert)
+	if err != nil {
+		return err
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(data) {
+		return errors.New("invalid QUIC certificate")
+	}
+	conf := &tls.Config{RootCAs: roots, ServerName: strings.TrimSuffix(flag.Arg(0), "."), NextProtos: []string{rocketquic.Protocol}, MinVersion: tls.VersionTLS13}
+	conn, err := quic.Dial(context.Background(), rocketquic.Wrap(pc, mtu), remote, conf, rocketquic.Config())
+	if err != nil {
+		return err
+	}
+	defer conn.CloseWithError(0, "")
+	stop := context.AfterFunc(conn.Context(), func() { ln.Close() })
+	defer stop()
+	log.Printf("effective MTU %d (Ragnar QUIC)", mtu)
+	for {
+		tcp, err := ln.AcceptTCP()
+		if err != nil {
+			return err
+		}
+		go func() {
+			stream, e := conn.OpenStreamSync(conn.Context())
+			if e != nil {
+				tcp.Close()
+				return
+			}
+			rocketquic.Relay(conn.Context(), tcp, stream)
+		}()
+	}
+}

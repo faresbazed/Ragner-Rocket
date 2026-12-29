@@ -295,6 +295,15 @@ async function boxes(page, selector) {
       await page.locator('#pickerList .pickerRow', { hasText: mode }).first().click();
     };
     assert(await page.textContent('#sessionModeValue') === 'Adaptive' && !await page.isVisible('#sessionTuning'), `${tag}: Adaptive by default`);
+    await page.click('#dnsSettings summary');
+    const toggleDNS = key => page.locator(`#${key}Row .switch`).click();
+    await toggleDNS('dnsQuic');
+    assert(await page.isVisible('#certRow') && !await page.isVisible('#keyRow'), `${tag}: QUIC certificate replaces KCP key`);
+    await toggleDNS('dnsQuic');
+    await page.click('#quickPoll');
+    await page.fill('#resolver', 'dns.example:53');
+    await page.click('#resolverTypeRow');
+    await page.locator('#pickerList .pickerRow', { hasText: 'TLS (DoT)' }).click();
     await pickMode('TunnelKit');
     assert(await page.isVisible('#sessionTuning') && !await page.isVisible('#bondRow'), `${tag}: manual settings replace bonding`);
     await page.fill('#kcpWindow', '256');
@@ -319,10 +328,19 @@ async function boxes(page, selector) {
     assert(await page.textContent('#sessionModeValue') === 'TunnelKit' && await page.inputValue('#ednsSize') === '1232', `${tag}: saved mode and tuning reopen`);
     assert(await page.locator('#editorDialog .editorBody').evaluate(el => el.scrollWidth <= el.clientWidth + 1), `${tag}: tuning fits the viewport`);
     await pickMode('Adaptive');
+    await page.click('#dnsSettings summary');
+    await toggleDNS('adaptivePoll');
+    await toggleDNS('rankDns');
+    await toggleDNS('autoEdns');
+    assert(await page.isDisabled('#ednsSize'), `${tag}: EDNS manual field inactive while learning`);
     await page.click('#save');
     await page.waitForFunction(() => !document.querySelector('#editorDialog').open);
     const restored = calls.filter(([op]) => op === 'save').pop()[1];
-    assert(!restored.sessionMode && restored.kcpWindow === undefined && restored.ednsSize === undefined, `${tag}: switching back removes manual overrides`);
+    assert(restored.rankDns && restored.adaptivePoll && restored.autoEdns && !restored.sessionMode && restored.kcpWindow === undefined && restored.ednsSize === 1232 && restored.pollMs === 120 && restored.pollMaxMs === 1000 && restored.resolver === 'tls://dns.example', `${tag}: switching back preserves shared DNS tuning only`);
+    await page.click('#tabOpenVPN');
+    assert(await page.isVisible('#importOpenVPN') && !await page.isVisible('#addConfig') && await page.isDisabled('#power'), `${tag}: OpenVPN handoff is separate from Ragnar VPN`);
+    await page.click('#tabXray');
+    assert(await page.isVisible('#addConfig') && !await page.isVisible('#openvpnPanel'), `${tag}: return to Xray`);
     assert(pageErrors.length === 0, `${tag}: no uncaught JS errors ` + pageErrors.join('; '));
     await context.close();
   }

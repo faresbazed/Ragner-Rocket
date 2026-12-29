@@ -35,10 +35,17 @@ type Profile struct {
 	Resolver string `json:"resolver"`
 	Cert     string `json:"cert"`
 	// Empty selects the original adaptive SlowDNS behavior for older profiles.
-	SessionMode string `json:"sessionMode,omitempty"`
-	KCPWindow   int    `json:"kcpWindow,omitempty"`
-	QNameLimit  int    `json:"qnameLimit,omitempty"`
-	EDNSSize    int    `json:"ednsSize,omitempty"`
+	SessionMode  string `json:"sessionMode,omitempty"`
+	KCPWindow    int    `json:"kcpWindow,omitempty"`
+	QNameLimit   int    `json:"qnameLimit,omitempty"`
+	EDNSSize     int    `json:"ednsSize,omitempty"`
+	PollMS       int    `json:"pollMs,omitempty"`
+	PollMaxMS    int    `json:"pollMaxMs,omitempty"`
+	PollBurst    int    `json:"pollBurst,omitempty"`
+	AutoEDNS     bool   `json:"autoEdns,omitempty"`
+	AdaptivePoll bool   `json:"adaptivePoll,omitempty"`
+	RankDNS      bool   `json:"rankDns,omitempty"`
+	DNSQUIC      bool   `json:"dnsQuic,omitempty"`
 	// Bond stripes one stream across every SlowDNS resolver with the
 	// server's ragnar-bond daemon. Off by default: a single resolver
 	// never pays for it, and an un-upgraded server falls back to the
@@ -166,6 +173,7 @@ type plan struct {
 	resolverFlag               string
 	resolvers                  []resolver
 	certificate                []byte
+	quicCertPath               string
 	peer                       peer
 }
 
@@ -288,8 +296,22 @@ func prepare(p Profile) (plan, error) {
 		q.Resolver, q.resolverFlag = q.resolvers[0].address, q.resolvers[0].flag
 		if q.dns {
 			b, e := hex.DecodeString(p.Pubkey)
-			if e != nil || len(b) != 32 {
+			if !p.DNSQUIC && (e != nil || len(b) != 32) {
 				return q, errors.New("enter the 64 hex digits of the SlowDNS public key")
+			}
+			if q.EDNSSize != 0 && (q.EDNSSize < 512 || q.EDNSSize > 4096) {
+				return q, errors.New("choose 0 for the default EDNS or 512 to 4096 bytes")
+			}
+
+			initial, idle := p.PollMS, p.PollMaxMS
+			if initial == 0 {
+				initial = 500
+			}
+			if idle == 0 {
+				idle = 10000
+			}
+			if initial < 20 || initial > 1000 || idle < initial || idle > 10000 || p.PollBurst < 0 || p.PollBurst > 64 {
+				return q, errors.New("choose 20–1000 ms polling, an idle ceiling from that interval to 10000 ms, and 1–64 pending polls")
 			}
 			switch p.SessionMode {
 			case "", "adaptive":
@@ -313,20 +335,18 @@ func prepare(p Profile) (plan, error) {
 				if q.QNameLimit < minName || q.QNameLimit > 255 {
 					return q, fmt.Errorf("choose a QNAME limit from %d to 255 bytes for this domain", minName)
 				}
-				if q.EDNSSize != 0 && (q.EDNSSize < 512 || q.EDNSSize > 4096) {
-					return q, errors.New("choose 0 for automatic EDNS or 512 to 4096 bytes")
-				}
 			default:
 				return q, errors.New("choose Adaptive or TunnelKit for SlowDNS sessions")
 			}
-		} else {
+		}
+		if q.slip || p.DNSQUIC {
 			der, err := base64.StdEncoding.DecodeString(strings.TrimSpace(p.Cert))
 			if block, _ := pem.Decode([]byte(p.Cert)); block != nil && block.Type == "CERTIFICATE" {
 				der = block.Bytes
 				err = nil
 			}
 			if _, e := x509.ParseCertificate(der); e != nil || err != nil {
-				return q, errors.New("enter a Slipstream certificate in PEM or base64 DER format")
+				return q, errors.New("enter a server certificate in PEM or base64 DER format")
 			}
 			q.certificate = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 		}
@@ -395,7 +415,7 @@ func Start(ctx context.Context, p Profile) (*Run, error) {
 	}
 	r := &Run{scope: newScope(ctx), port: ln.Addr().(*net.TCPAddr).Port}
 	var certPath string
-	if q.slip {
+	if q.certificate != nil {
 		// The CLI accepts the public server certificate only as a file. Re-encode
 		// just the DER certificate, never a supplied PEM bundle or private key.
 		dir, e := os.MkdirTemp("", "rocket-cert-")
@@ -450,41 +470,56 @@ func directDNSRelay(q plan) bool { return q.dns && !q.ssh }
 // are pooled inside one client, which stripes DNS queries across them (UDP
 // and DoH entries each listed under their own flag).
 func resolverArgs(q plan) []string {
-	var udp, doh []string
-	for _, r := range q.resolvers {
-		if r.flag == "-doh" {
-			doh = append(doh, r.address)
-		} else {
-			udp = append(udp, r.address)
-		}
-	}
-	if len(udp) == 1 && len(doh) == 0 {
-		return []string{"-udp", udp[0]}
-	}
-	if len(doh) == 1 && len(udp) == 0 {
-		return []string{"-doh", doh[0]}
+	if len(q.resolvers) == 1 {
+		return resolverArgsFor(q.resolvers[0])
 	}
 	var args []string
-	if len(udp) > 0 {
-		args = append(args, "-udp", strings.Join(udp, ","))
-	}
-	if len(doh) > 0 {
-		args = append(args, "-doh", strings.Join(doh, ","))
+	for _, flag := range []string{"-udp", "-doh", "-dot"} {
+		var addresses []string
+		for _, r := range q.resolvers {
+			if r.flag == flag {
+				addresses = append(addresses, r.address)
+			}
+		}
+		if len(addresses) > 0 {
+			args = append(args, flag, strings.Join(addresses, ","))
+		}
 	}
 	return args
 }
 
 func (q plan) slowDNSArgs(port int) []string {
 	args := resolverArgs(q)
-	if q.SessionMode == tunnelKitMode {
+	if q.SessionMode == tunnelKitMode && !q.DNSQUIC {
 		window := strconv.Itoa(q.KCPWindow)
 		args = append(args, "-kcp-window", window, "-kcp-min-window", window,
 			"-qname-limit", strconv.Itoa(q.QNameLimit))
-		if q.EDNSSize > 0 {
-			args = append(args, "-edns-size", strconv.Itoa(q.EDNSSize))
+	}
+	for _, opt := range []struct {
+		flag  string
+		value int
+	}{
+		{"-edns-size", q.EDNSSize}, {"-poll-ms", q.PollMS}, {"-poll-max-ms", q.PollMaxMS}, {"-poll-burst", q.PollBurst},
+	} {
+		if opt.value > 0 {
+			args = append(args, opt.flag, strconv.Itoa(opt.value))
 		}
 	}
-	return append(args, "-pubkey", q.Pubkey, q.NS, local(port))
+	if q.AutoEDNS {
+		args = append(args, "-auto-edns")
+	}
+	if q.AdaptivePoll {
+		args = append(args, "-adaptive-poll")
+	}
+	if q.RankDNS && len(q.resolvers) > 1 {
+		args = append(args, "-rank-dns")
+	}
+	if q.DNSQUIC {
+		args = append(args, "-quic-cert", q.quicCertPath)
+	} else {
+		args = append(args, "-pubkey", q.Pubkey)
+	}
+	return append(args, "-dns-stats", q.NS, local(port))
 }
 
 func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string, noBond *atomic.Bool) (aggregate.Dial, error) {
@@ -494,6 +529,7 @@ func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string,
 	var lanes *bondLanes
 	if q.dns || q.slip {
 		if q.dns {
+			q.quicCertPath = certPath
 			if q.bond && !noBond.Load() {
 				// One dnstt-client per resolver, striped into one
 				// stream by the bond layer. A server without
@@ -501,6 +537,7 @@ func (r *laneRun) startLane(ctx context.Context, q plan, i int, certPath string,
 				lanes, err = r.openBondLanes(ctx, q, noBond)
 			}
 			if err == nil && lanes == nil {
+				r.dnsStats = newDNSStats(q.resolvers, false)
 				endpoint, err = r.launch(ctx, "dnstt-client", func(port int) ([]string, []byte) {
 					return q.slowDNSArgs(port), nil
 				}, false)

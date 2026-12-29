@@ -24,6 +24,9 @@ func (r resolver) display() string {
 		u, _ := url.Parse(r.address)
 		return "https://" + u.Host
 	}
+	if r.flag == "-dot" {
+		return "tls://" + r.address
+	}
 	return r.address
 }
 func parseResolvers(raw string, slow bool) ([]resolver, error) {
@@ -37,7 +40,17 @@ func parseResolvers(raw string, slow bool) ([]resolver, error) {
 	for i, item := range parts {
 		v := strings.TrimSpace(item)
 		flag := "-udp"
-		if slow && strings.HasPrefix(v, "https://") {
+		if slow && strings.HasPrefix(v, "tls://") {
+			u, err := url.Parse(v)
+			if err != nil || u.User != nil || strings.ContainsAny(strings.TrimPrefix(v, "tls://"), "/?#%") || !validHost(u.Hostname()) || strings.HasSuffix(u.Host, ":") || (u.Port() != "" && !validEndpoint(u.Host)) {
+				return nil, fmt.Errorf("resolver %d: use tls://hostname or tls://hostname:port", i+1)
+			}
+			port := u.Port()
+			if port == "" {
+				port = "853"
+			}
+			flag, v = "-dot", net.JoinHostPort(u.Hostname(), port)
+		} else if slow && strings.HasPrefix(v, "https://") {
 			u, err := url.Parse(v)
 			if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery || !validHost(u.Hostname()) || strings.HasSuffix(u.Host, ":") || u.Port() != "" && !validEndpoint(u.Host) {
 				return nil, fmt.Errorf("invalid HTTPS resolver %d", i+1)
@@ -146,6 +159,10 @@ func PingProfile(ctx context.Context, p Profile) (int64, error) {
 		first := list[0]
 		if first.flag == "-udp" {
 			return timedProbe(ctx, 4*time.Second, dnsProbe(first.address))
+		}
+		if first.flag == "-dot" {
+			target = first.address
+			break
 		}
 		u, _ := url.Parse(first.address)
 		target = u.Host

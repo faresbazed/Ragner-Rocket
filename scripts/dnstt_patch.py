@@ -23,10 +23,9 @@ This patch brings the client in line with the server it talks to:
       -kcp-min-window N  smallest window (default 64)
   * smux per-stream buffer 1 MB -> 2 MB and session receive buffer -> 8 MB
     so concurrent SSH channels do not head-of-line block each other.
-  * Multi-resolver query pool: -udp and/or -doh accept a comma-separated
-    list (and both may be given together). A single resolver keeps the
-    stock single-socket path with zero overhead; two or more resolvers are
-    striped across inside this one client: queries rotate over the
+  * Multi-resolver query pool: -udp, -dot and/or -doh accept a comma-separated
+    list. Statistics, ranking and automatic EDNS use per-path tracking;
+    queries rotate over the
     resolvers with a per-resolver in-flight cap, a resolver that errors
     backs off exponentially, and answers from any resolver are accepted.
   * DoH transport: 32 -> 64 concurrent senders for the larger window.
@@ -38,6 +37,7 @@ scripts/android_engines.py (Android build) to the pinned dnstt source.
 from pathlib import Path
 import re
 import sys
+import shutil
 
 UPSTREAM = 'dnstt v1.20260501.0 (net2share/dnstt)'
 
@@ -71,8 +71,11 @@ def patch_consts(text):
 
 
 RESOLVER_OPTIONS = '''\t// Ragnar Turbo client: one resolver keeps the upstream single path with
-\t// no extra framing; a comma-separated list of -udp or -doh resolvers (or
-\t// both flags together) is pooled and queries stripe across all of them.
+\t// no extra framing; a comma-separated list of -udp, -dot or -doh resolvers (or
+\t// multiple flags together) is pooled and queries stripe across all of them.
+\tif pollMS < 20 || pollMS > 1000 || pollMaxMS < pollMS || pollMaxMS > 10000 || pollLimit < 1 || pollLimit > 64 {
+\t\tlog.Fatal("invalid polling settings")
+\t}
 \tremoteAddr, pconn, err := openResolvers(udpAddr, dohURL, dotAddr, utlsClientHelloID)
 \tif err != nil {
 \t\tfmt.Fprintln(os.Stderr, err)
@@ -96,6 +99,8 @@ type poolResolver struct {
 	addr     net.Addr // destination passed to WriteTo (DummyAddr for DoH)
 	name     string
 	inflight atomic.Int64
+	cost atomic.Int64
+	health pathHealth
 	fails    atomic.Int32
 	until    atomic.Int64 // unix nanos until which this resolver is backed off
 }
@@ -119,10 +124,9 @@ func openResolvers(udpList, dohList, dotAddr string, utlsID *utls.ClientHelloID)
 	}
 	udp := split(udpList)
 	doh := split(dohList)
-	if dotAddr != "" && (len(udp) > 0 || len(doh) > 0) {
-		return nil, nil, fmt.Errorf("only one of -doh, -dot, and -udp may be given")
-	}
-	if dotAddr == "" && len(udp) == 0 && len(doh) == 0 {
+	dot := split(dotAddr)
+	count := len(udp)+len(doh)+len(dot)
+	if count == 0 {
 		return nil, nil, fmt.Errorf("one of -doh, -dot, or -udp is required")
 	}
 	dohTransport := func() http.RoundTripper {
@@ -137,7 +141,7 @@ func openResolvers(udpList, dohList, dotAddr string, utlsID *utls.ClientHelloID)
 		}
 		return NewUTLSRoundTripper(nil, utlsID)
 	}
-	if dotAddr != "" {
+	newTLS := func(address string) (net.PacketConn, error) {
 		var dialTLSContext func(ctx context.Context, network, addr string) (net.Conn, error)
 		if utlsID == nil {
 			dialTLSContext = (&tls.Dialer{}).DialContext
@@ -146,11 +150,14 @@ func openResolvers(udpList, dohList, dotAddr string, utlsID *utls.ClientHelloID)
 				return utlsDialContext(ctx, network, addr, nil, utlsID)
 			}
 		}
-		conn, err := NewTLSPacketConn(dotAddr, dialTLSContext)
-		return turbotunnel.DummyAddr{}, conn, err
+		return NewTLSPacketConn(address, dialTLSContext)
 	}
 	// One resolver: the stock single path.
-	if len(udp)+len(doh) == 1 {
+	if count == 1 && !reportDNS && !autoEDNS {
+		if len(dot) == 1 {
+			conn, err := newTLS(dot[0])
+			return turbotunnel.DummyAddr{}, conn, err
+		}
 		if len(udp) == 1 {
 			addr, err := net.ResolveUDPAddr("udp", udp[0])
 			if err != nil {
@@ -182,11 +189,18 @@ func openResolvers(udpList, dohList, dotAddr string, utlsID *utls.ClientHelloID)
 		resolvers = append(resolvers, &poolResolver{conn: conn, addr: addr, name: s})
 	}
 	for _, s := range doh {
-		conn, err := NewHTTPPacketConn(dohTransport(), s, 32)
+		senders := 32
+		if count == 1 { senders = 64 }
+		conn, err := NewHTTPPacketConn(dohTransport(), s, senders)
 		if err != nil {
 			closeAll()
 			return nil, nil, err
 		}
+		resolvers = append(resolvers, &poolResolver{conn: conn, addr: turbotunnel.DummyAddr{}, name: s})
+	}
+	for _, s := range dot {
+		conn, err := newTLS(s)
+		if err != nil { closeAll(); return nil, nil, err }
 		resolvers = append(resolvers, &poolResolver{conn: conn, addr: turbotunnel.DummyAddr{}, name: s})
 	}
 	log.Printf("resolver pool: %d resolvers", len(resolvers))
@@ -204,8 +218,11 @@ type poolPacketConn struct {
 
 func newPoolPacketConn(resolvers []*poolResolver) *poolPacketConn {
 	p := &poolPacketConn{resolvers: resolvers, incoming: make(chan []byte, 256), closed: make(chan struct{})}
+	p.wg.Add(1)
+	go p.report()
 	for _, r := range resolvers {
 		r := r
+		p.wg.Add(1)
 		go func() {
 			defer p.wg.Done()
 			buf := make([]byte, 4096)
@@ -233,8 +250,8 @@ func newPoolPacketConn(resolvers []*poolResolver) *poolPacketConn {
 				}
 				r.fails.Store(0)
 				r.until.Store(0)
-				if r.inflight.Load() > 0 {
-					r.inflight.Add(-1)
+				if n >= 12 && buf[2]&0x80 != 0 {
+					r.answer(question(buf[:n]), time.Now(), n, uint16(buf[2])<<8|uint16(buf[3]))
 				}
 				pkt := append([]byte(nil), buf[:n]...)
 				select {
@@ -262,7 +279,15 @@ func (p *poolPacketConn) pick(now int64, capped bool) *poolResolver {
 		if !capped && load >= poolMaxInflight {
 			continue
 		}
-		if best == nil || load < bestLoad {
+		if rankDNS {
+            // Reserve one in sixteen queries for a rotating health sample,
+            // including resolvers previously judged slow.
+            if start%16 == 0 && (start/16)%n == (start+i)%n { return r }
+            cost := r.cost.Load()
+            if cost == 0 { cost = 100 }
+            load = (1+load)*cost
+        }
+        if best == nil || load < bestLoad {
 			best, bestLoad = r, load
 		}
 	}
@@ -301,7 +326,7 @@ func (p *poolPacketConn) WriteTo(b []byte, _ net.Addr) (int, error) {
 			break
 		}
 		tried[idx] = true
-		if _, err := r.conn.WriteTo(b, r.addr); err != nil {
+		if err := r.writeQuery(b); err != nil {
 			lastErr = err
 			fails := min(int(r.fails.Add(1)), 6)
 			backoff := time.Duration(250<<uint(fails-1)) * time.Millisecond
@@ -311,7 +336,6 @@ func (p *poolPacketConn) WriteTo(b []byte, _ net.Addr) (int, error) {
 			r.until.Store(time.Now().Add(backoff).UnixNano())
 			continue
 		}
-		r.inflight.Add(1)
 		return len(b), nil
 	}
 	if lastErr == nil {
@@ -360,6 +384,13 @@ def patch_client_main(text):
         '\tflag.IntVar(&kcpWindowMax, "kcp-window", 512, "largest adaptive KCP window in packets; 0 keeps the upstream 64")\n'
         '\tflag.IntVar(&kcpWindowMin, "kcp-min-window", 64, "smallest adaptive KCP window in packets")\n'
         '\tflag.IntVar(&qnameLimit, "qname-limit", 255, "maximum encoded DNS name size in bytes")\n'
+        '\tflag.BoolVar(&reportDNS, "dns-stats", false, "report per-resolver performance")\n'
+        '\tflag.BoolVar(&rankDNS, "rank-dns", false, "prefer responsive resolvers")\n'
+        '\tflag.BoolVar(&autoEDNS, "auto-edns", false, "adapt EDNS size")\n'
+        '\tflag.BoolVar(&adaptivePoll, "adaptive-poll", false, "poll sooner after data")\n'
+        '\tflag.IntVar(&pollMS, "poll-ms", 500, "initial idle poll delay (ms)")\n'
+        '\tflag.IntVar(&pollMaxMS, "poll-max-ms", 10000, "maximum idle poll delay (ms)")\n'
+        '\tflag.IntVar(&pollLimit, "poll-burst", 16, "pending polls")\n'
         '\tflag.IntVar(&ednsSize, "edns-size", 4096, "EDNS UDP payload size")\n',
         'SlowDNS tuning flags',
     )
@@ -372,6 +403,8 @@ def patch_client_main(text):
         '\tkcpWindowMin = 64\n'
         '\tkcpWindowMax = 512\n'
         '\tqnameLimit = 255\n'
+        '\treportDNS, rankDNS, autoEDNS, adaptivePoll bool\n'
+        '\tpollMS, pollMaxMS, pollLimit = 500, 10000, 16\n'
         '\tednsSize = 4096\n'
         ')\n\n' + m.group(1),
         'KCP window variables',
@@ -538,8 +571,50 @@ def apply(root):
     dns = root / 'dnstt-client/dns.go'
     wire = _sub_once(dns.read_text(encoding='utf-8'), 'Class: 4096,',
                      'Class: uint16(ednsSize),', 'EDNS payload size')
+    wire = _sub_once(wire, r'initPollDelay += 500 \* time.Millisecond', '', 'initial polling')
+    wire = _sub_once(wire, r'maxPollDelay += 10 \* time.Second', '', 'maximum polling')
+    wire = _sub_once(wire, r'pollLimit = 16', '', 'burst limit')
+    wire = _sub_once(wire, 'pollDelay := initPollDelay',
+                     'initPollDelay := time.Duration(pollMS) * time.Millisecond\n'
+                     '\tmaxPollDelay := time.Duration(pollMaxMS) * time.Millisecond\n'
+                     '\tpollDelay := initPollDelay', 'poll timer')
+    # The pinned Go 1.24 module uses synchronous timers; Reset needs no drain.
+    wire = _sub_once(wire, r'if !pollTimer.Stop\(\) \{\s*<-pollTimer.C\s*\}\s*pollDelay = initPollDelay',
+                     'pollDelay = initPollDelay\n\t\t\tif adaptivePoll { pollDelay = max(20*time.Millisecond, initPollDelay/4) }', 'traffic polling')
+    wire = _sub_once(wire, 'pollTimer := time.NewTimer\\(pollDelay\\)',
+                     'pollTimer := time.NewTimer(pollDelay)\n\tdefer pollTimer.Stop()', 'timer cleanup')
+    resources = Path(__file__).with_name('dnstt')
+    for name in ('paths.go', 'paths_test.go'):
+        shutil.copyfile(resources / (name + '.txt'), main.with_name(name))
+    # Pin the QUIC dependency and its transitive checksums for both builds.
+    for name in ('go.mod', 'go.sum'):
+        shutil.copyfile(resources / name, root / name)
+    (root / 'rocketquic').mkdir()
+    shutil.copyfile(resources / 'packet.go.txt', root / 'rocketquic/packet.go')
+    shutil.copyfile(resources / 'client.go.txt', main.with_name('quic.go'))
+    server = root / 'dnstt-server/main.go'
+    shutil.copyfile(resources / 'server.go.txt', server.with_name('quic.go'))
+    service = server.read_text(encoding='utf-8')
+    service = _sub_once(service, r'ln, err := kcp.ServeConn[\s\S]*?defer ln.Close\(\)', '', 'server transport')
+    service = _sub_once(service, r'err := acceptSessions\(ln, privkey, mtu, upstream\)',
+        r'''if *quicCert != "" || *quicKey != "" {
+            if err := serveQUIC(ttConn, mtu, upstream); err != nil { log.Fatal(err) }
+            return
+        }
+        ln, err := kcp.ServeConn(nil, 0, 0, ttConn)
+        if err != nil { log.Fatal(err) }
+        defer ln.Close()
+        err = acceptSessions(ln, privkey, mtu, upstream)''', 'server listener')
+    service = _sub_once(service, r'if len\(privkey\) == 0 \{',
+                        'if len(privkey) == 0 && *quicCert == "" {', 'server key mode')
+    service = _sub_once(service, r'log.Printf\("pubkey %x", noise.PubkeyFromPrivkey\(privkey\)\)',
+                        'if *quicCert == "" { log.Printf("pubkey %x", noise.PubkeyFromPrivkey(privkey)) }', 'server key log')
+    server.write_text(service, encoding='utf-8')
     dns.write_text(wire, encoding='utf-8')
     source = main.read_text(encoding='utf-8')
+    source = _sub_once(source, 'if len\\(pubkey\\) == 0 {', 'if len(pubkey) == 0 && *quicCert == "" {', 'QUIC authentication')
+    source = _sub_once(source, r'log.Printf\("effective MTU %d", mtu\)',
+        'if *quicCert != "" { return runQUIC(ln,pconn,remoteAddr,mtu) }\n\tlog.Printf("effective MTU %d", mtu)', 'client QUIC mode')
     source = patch_imports(source)
     main.write_text(patch_client_main(source), encoding='utf-8')
 

@@ -56,6 +56,7 @@ type Run struct {
 func (r *Run) Port() int { return r.port }
 
 type laneRun struct {
+	dnsStats *dnsStats
 	*scope
 	health, ping probe
 	udpEndpoint  string
@@ -73,6 +74,7 @@ type laneRun struct {
 // dnstt-client's window log line, so the session pool can tell when the
 // resolver's queue is inflated.
 func (r *laneRun) observeKCP(line string) {
+	r.dnsStats.observe(line, -1)
 	i := strings.Index(line, "kcp window ")
 	if i < 0 {
 		return
@@ -243,14 +245,15 @@ type Stats struct {
 	AutoPing     bool        `json:"autoPing"`
 }
 type LaneStats struct {
-	ID       int    `json:"id"`
-	State    string `json:"state"`
-	Resolver string `json:"resolver,omitempty"`
-	HostKey  string `json:"hostKey,omitempty"`
-	PingMs   *int64 `json:"pingMs"`
-	Up       int64  `json:"up"`
-	Down     int64  `json:"down"`
-	Active   int64  `json:"active"`
+	DNS      []DNSStat `json:"dns,omitempty"`
+	ID       int       `json:"id"`
+	State    string    `json:"state"`
+	Resolver string    `json:"resolver,omitempty"`
+	HostKey  string    `json:"hostKey,omitempty"`
+	PingMs   *int64    `json:"pingMs"`
+	Up       int64     `json:"up"`
+	Down     int64     `json:"down"`
+	Active   int64     `json:"active"`
 	// Bond carries the per-resolver breakdown when this lane runs
 	// ragnar-bond: state, round trip, throughput and active share of
 	// each independent DNS path.
@@ -270,8 +273,11 @@ func (r *Run) Stats() Stats {
 			l.PingMs = &v
 		}
 		s.mu.Unlock()
-		if lane := s.lane.Load(); lane != nil && lane.bond != nil {
-			l.Bond = lane.bond.collector.stats()
+		if lane := s.lane.Load(); lane != nil {
+			l.DNS = lane.dnsStats.snapshot()
+			if lane.bond != nil {
+				l.Bond = lane.bond.collector.stats()
+			}
 		}
 		switch l.State {
 		case "online":

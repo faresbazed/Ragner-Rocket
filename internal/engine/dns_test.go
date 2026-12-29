@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"net/url"
 	"os"
@@ -139,16 +141,40 @@ func dnsServer(t *testing.T, ctx context.Context, p *Profile, target string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		pub := filepath.Join(dir, "pub")
-		if err := exec.CommandContext(ctx, prog, "-gen-key", "-privkey-file", key, "-pubkey-file", pub).Run(); err != nil {
-			t.Fatal(err)
+		if p.DNSQUIC {
+			public, private, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			template := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{p.NS}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+			der, err := x509.CreateCertificate(rand.Reader, template, template, public, private)
+			if err != nil {
+				t.Fatal(err)
+			}
+			k, err := x509.MarshalPKCS8PrivateKey(private)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.Cert = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+			if err = os.WriteFile(cert, []byte(p.Cert), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(key, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: k}), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cmd = exec.CommandContext(ctx, prog, "-udp", p.Resolver, "-quic-cert", cert, "-quic-key", key, p.NS, target)
+		} else {
+			pub := filepath.Join(dir, "pub")
+			if err := exec.CommandContext(ctx, prog, "-gen-key", "-privkey-file", key, "-pubkey-file", pub).Run(); err != nil {
+				t.Fatal(err)
+			}
+			b, err := os.ReadFile(pub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.Pubkey = strings.TrimSpace(string(b))
+			cmd = exec.CommandContext(ctx, prog, "-udp", p.Resolver, "-privkey-file", key, p.NS, target)
 		}
-		b, err := os.ReadFile(pub)
-		if err != nil {
-			t.Fatal(err)
-		}
-		p.Pubkey = strings.TrimSpace(string(b))
-		cmd = exec.CommandContext(ctx, prog, "-udp", p.Resolver, "-privkey-file", key, p.NS, target)
 	} else {
 		prog, err := binary("slipstream-server")
 		if err != nil {
@@ -187,11 +213,17 @@ func TestDNSTunnels(t *testing.T) {
 	if os.Getenv("RAGNAR_TEST_DNS") == "" {
 		t.Skip("optional loopback test using dnstt, slipstream and Xray binaries")
 	}
-	for _, name := range []string{"slowdns", "slowdns-tunnelkit", "slipstream"} {
+	for _, name := range []string{"slowdns", "slowdns-tunnelkit", "slowdns-quic", "slipstream"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
 			p := Profile{Port: freePort(t), Mode: name, Sessions: 2}
+			if name == "slowdns-quic" {
+				p.Mode = "slowdns"
+				p.DNSQUIC = true
+				p.AutoEDNS = true
+				p.AdaptivePoll = true
+			}
 			if name == "slowdns-tunnelkit" {
 				p.Mode, p.SessionMode = "slowdns", "tunnelkit"
 				p.KCPWindow, p.QNameLimit, p.EDNSSize = 256, 190, 1232
@@ -219,6 +251,17 @@ func TestDNSTunnels(t *testing.T) {
 			var buf [12]byte
 			_, err = io.ReadFull(c, buf[:])
 			c.Close()
+			if p.DNSQUIC {
+				deadline := time.Now().Add(3 * time.Second)
+				for len(r.Stats().Lanes[0].DNS) == 0 && time.Now().Before(deadline) {
+					time.Sleep(25 * time.Millisecond)
+				}
+				data := r.Stats().Lanes[0].DNS
+				if len(data) != 1 || data[0].RTT == 0 || data[0].Samples == 0 || data[0].Bytes <= 0 || data[0].Resolver != p.Resolver {
+					r.Close()
+					t.Fatalf("missing path stats: %+v", data)
+				}
+			}
 			r.Close()
 			if err != nil || string(buf[:]) != "HTTP/1.0 400" {
 				t.Fatalf("expected HTTP response from local fixture, got %q: %v", buf, err)

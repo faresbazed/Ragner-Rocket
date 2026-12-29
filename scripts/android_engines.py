@@ -79,6 +79,9 @@ def build(args, work):
                        env={**env, 'GOOS': 'android', 'GOARCH': goarch, 'CGO_ENABLED': '1',
                             'GOTOOLCHAIN': 'go1.26.0'})
         stage(dest / 'libdnstt.so', (work / 'dnstt-client').read_bytes(), machine)
+    (args.out / 'notices').mkdir(exist_ok=True)
+    shutil.copyfile(Path(__file__).with_name('dnstt') / 'LICENSE-quic-go.txt',
+                    args.out / 'notices/LICENSE-quic-go.txt')
     if args.dnstt_only:
         return
     slip = extract(args.cache, work / 'slip', SLIP_URL,

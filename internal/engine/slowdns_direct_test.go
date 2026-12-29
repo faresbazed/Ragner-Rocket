@@ -119,3 +119,42 @@ func TestSlowDNSSessionModes(t *testing.T) {
 		}
 	}
 }
+
+func TestSlowDNSTransportsAndPolling(t *testing.T) {
+	p := slowDNSProfile("slowdns-xray")
+	p.Resolver = "tls://dns.example, https://other.example/dns-query, tls://[::1]:8853, 192.0.2.1"
+	p.PollMS, p.PollMaxMS, p.PollBurst, p.EDNSSize = 120, 1000, 20, 1232
+	q, err := prepare(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Join(q.slowDNSArgs(1234), " ")
+	if !strings.HasPrefix(args, "-udp 192.0.2.1:53 -doh https://other.example/dns-query -dot dns.example:853,[::1]:8853 -edns-size 1232 -poll-ms 120 -poll-max-ms 1000 -poll-burst 20 -pubkey ") {
+		t.Fatal("wrong pooled resolver options")
+	}
+	p.SessionMode = "tunnelkit"
+	q, err = prepare(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lane, display := q.forSession(2)
+	if display != "tls://[::1]:8853" || !strings.HasPrefix(strings.Join(lane.slowDNSArgs(1234), " "), "-dot [::1]:8853 -kcp-window") {
+		t.Fatal("wrong TLS session")
+	}
+	for _, bad := range []string{"tls://user@dns.example", "tls://dns.example/path", "tls://dns.example:0", "tls://dns.example?test", "tls://"} {
+		if _, err := parseResolvers(bad, true); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+	if _, err := parseResolvers("tls://dns.example", false); err == nil {
+		t.Fatal("Slipstream accepted TLS resolver")
+	}
+	p.SessionMode = ""
+	for _, change := range []func(*Profile){func(v *Profile) { v.PollMS = 10 }, func(v *Profile) { v.PollMaxMS = 100 }, func(v *Profile) { v.PollBurst = -1 }, func(v *Profile) { v.PollBurst = 65 }, func(v *Profile) { v.EDNSSize = 123 }} {
+		invalid := p
+		change(&invalid)
+		if _, err := prepare(invalid); err == nil {
+			t.Fatal("invalid DNS tuning accepted")
+		}
+	}
+}

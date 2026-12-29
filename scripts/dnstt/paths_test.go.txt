@@ -1,0 +1,60 @@
+package main
+
+import (
+	"testing"
+	"time"
+)
+
+func TestEDNSLearning(t *testing.T) {
+	oldAuto, oldSize := autoEDNS, ednsSize
+	defer func() { autoEDNS, ednsSize = oldAuto, oldSize }()
+	autoEDNS = true
+	r := &poolResolver{}
+	start := time.Now()
+	reply := func(n int, flags uint16) int {
+		size := r.start("request", start)
+		r.answer("request", start.Add(50*time.Millisecond), n, flags)
+		return size
+	}
+	if reply(100, 0x8200) != 1232 || reply(1600, 0x8000) != 4096 {
+		t.Fatal("truncated path did not increase EDNS")
+	}
+	for i := 0; i < 4; i++ {
+		reply(0, 0)
+	}
+	if reply(1100, 0x8000) != 1232 || r.inflight.Load() != 0 {
+		t.Fatal("size did not recover from loss")
+	}
+	autoEDNS = false
+	ednsSize = 1400
+	r = &poolResolver{}
+	if reply(100, 0x8200) != 1400 || reply(1200, 0x8000) != 1400 {
+		t.Fatal("manual EDNS changed")
+	}
+}
+func TestRankedRecovery(t *testing.T) {
+	old := rankDNS
+	defer func() { rankDNS = old }()
+	rankDNS = true
+	p := &poolPacketConn{resolvers: []*poolResolver{{}, {}}}
+	a, b := p.resolvers[0], p.resolvers[1]
+	a.cost.Store(10)
+	b.cost.Store(1000)
+	count := func() int {
+		n := 0
+		for i := 0; i < 64; i++ {
+			if p.pick(time.Now().UnixNano(), false) == a {
+				n++
+			}
+		}
+		return n
+	}
+	if n := count(); n < 55 || n == 64 {
+		t.Fatal("expected preference with occasional recovery samples", n)
+	}
+	a.cost.Store(500)
+	b.cost.Store(10)
+	if count() > 10 {
+		t.Fatal("failed to follow recovered resolver")
+	}
+}

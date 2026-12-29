@@ -336,6 +336,15 @@ func Run(parent context.Context) error {
 					ms = -1
 				}
 				val = ms
+			case "openOpenVPN", "importOpenVPN":
+				c.mu.Lock()
+				idle := c.state == "idle"
+				c.mu.Unlock()
+				if !idle {
+					problem = errors.New("Disconnect Ragnar first.")
+				} else {
+					problem = openVPN(op == "importOpenVPN")
+				}
 			case "connect":
 				problem = c.connect(ctx, p)
 			case "disconnect":

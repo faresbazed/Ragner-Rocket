@@ -29,7 +29,8 @@ import java.util.concurrent.TimeUnit;
 import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
-    private static final int VPN = 1, FILE = 2, NOTIFICATIONS = 3;
+    private static final int VPN = 1, FILE = 2, NOTIFICATIONS = 3, OPENVPN = 4;
+    private static final String OPENVPN_PACKAGE = "net.openvpn.openvpn";
     private static final String ORIGIN = "https://appassets.androidplatform.net/";
     private WebView web;
     private RocketService.Connection pending;
@@ -149,6 +150,16 @@ public final class MainActivity extends Activity {
                 RocketService.denied(pending, "VPN permission was declined. Tap Connect to try again.");
                 pending = null;
             }
+        } else if (request == OPENVPN && result == RESULT_OK && data != null) {
+            Uri profile = data.getData();
+            if (profile == null || !"content".equals(profile.getScheme())) return;
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW).setPackage(OPENVPN_PACKAGE)
+                    .setDataAndType(profile, "application/x-openvpn-profile")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+            } catch (RuntimeException e) {
+                android.widget.Toast.makeText(this, "Import the .ovpn file inside OpenVPN Connect.", android.widget.Toast.LENGTH_LONG).show();
+            }
         } else if (request == FILE && file != null) {
             Uri uri = result == RESULT_OK && data != null ? data.getData() : null;
             file.onReceiveValue(uri != null && "content".equals(uri.getScheme()) ? new Uri[]{uri} : null);
@@ -198,6 +209,22 @@ public final class MainActivity extends Activity {
                     case "cancelPings": probes.getQueue().clear(); break;
                     case "save": case "profiles": case "delete":
                         result = Profiles.update(MainActivity.this, op, p); break;
+                    case "openOpenVPN": case "importOpenVPN": {
+                        if (!"idle".equals(RocketService.status(version).getString("state"))) return error("Disconnect Ragnar first.");
+                        Intent launch = getPackageManager().getLaunchIntentForPackage(OPENVPN_PACKAGE);
+                        if (launch == null) return error("Install OpenVPN Connect first.");
+                        runOnUiThread(() -> {
+                            try {
+                                if (op.equals("importOpenVPN")) {
+                                    Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
+                                    startActivityForResult(pick, OPENVPN);
+                                } else startActivity(launch);
+                            } catch (RuntimeException e) {
+                                android.widget.Toast.makeText(MainActivity.this, "Cannot open OpenVPN Connect or file picker.", android.widget.Toast.LENGTH_LONG).show();
+                            }
+                        });
+                        break;
+                    }
                     case "connect":
                         RocketService.Connection c = RocketService.reserve(p);
                         runOnUiThread(() -> {
