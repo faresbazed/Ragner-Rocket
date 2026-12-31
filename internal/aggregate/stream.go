@@ -102,8 +102,8 @@ func (s *Server) proxyAttempt(ctx context.Context, client, upstream net.Conn, la
 	}
 	firstByte := make(chan struct{})
 	var firstByteOnce sync.Once
-	firstWrite := make(chan struct{})
-	var firstWriteOnce sync.Once
+	uploadChanged := make(chan struct{}, 1)
+	var uploadDeadline time.Time // protected by mu
 	downDone := make(chan struct{})
 	clientUpDone := make(chan struct{})
 	upEnd := make(chan struct{}, 1)
@@ -115,20 +115,44 @@ func (s *Server) proxyAttempt(ctx context.Context, client, upstream net.Conn, la
 		default:
 		}
 	}
-	// Replay what an earlier attempt already forwarded, before reading any
-	// more from the client so the bytes stay in order.
-	if len(replay) > 0 {
-		if _, werr := upstream.Write(replay); werr != nil {
-			return attemptUpstreamEnded, replay, replayable
+	// Bound a blocked write, but start the short first-response timeout only
+	// after the latest chunk made it upstream. Beyond the replay cap, allow
+	// a normal upload to finish and wait longer for its server's response.
+	progress := func(writing bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if seen {
+			return
 		}
-		s.up.Add(int64(len(replay)))
-		firstWriteOnce.Do(func() { close(firstWrite) })
+		delay := 30 * time.Second
+		if !writing && replayable {
+			delay = watchdogDelay(lane)
+		}
+		uploadDeadline = time.Now().Add(delay)
+		signal(uploadChanged)
+	}
+	write := func(data []byte) bool {
+		progress(true)
+		n, err := upstream.Write(data)
+		s.up.Add(int64(n))
+		if err != nil || n != len(data) {
+			if !aborting.Load() {
+				signal(upErr)
+			}
+			return false
+		}
+		progress(false)
+		return true
 	}
 
 	// client → upstream. Never closes the client on an upstream failure so a
 	// retry can keep using it.
 	go func() {
 		defer close(clientUpDone)
+		// Replay before reading another byte, with the same write watchdog.
+		if len(replay) > 0 && !write(replay) {
+			return
+		}
 		b := relayBuffers.Get().(*[]byte)
 		defer relayBuffers.Put(b)
 		for {
@@ -144,15 +168,9 @@ func (s *Server) proxyAttempt(ctx context.Context, client, upstream net.Conn, la
 					}
 				}
 				mu.Unlock()
-				if _, werr := upstream.Write((*b)[:n]); werr != nil {
-					if aborting.Load() {
-						return
-					}
-					signal(upErr)
+				if !write((*b)[:n]) {
 					return
 				}
-				s.up.Add(int64(n))
-				firstWriteOnce.Do(func() { close(firstWrite) })
 			}
 			if rerr != nil {
 				if aborting.Load() {
@@ -234,11 +252,24 @@ waitFirst:
 		case <-firstByte:
 			result = attemptStreamed
 			break waitFirst
-		case <-firstWrite:
-			firstWrite = nil
-			timer = time.NewTimer(watchdogDelay(lane))
-			timerC = timer.C
+		case <-uploadChanged:
+			mu.Lock()
+			remaining := time.Until(uploadDeadline)
+			mu.Unlock()
+			if timer == nil {
+				timer = time.NewTimer(remaining)
+				timerC = timer.C
+			} else {
+				timer.Reset(remaining)
+			}
 		case <-timerC:
+			// A write or response may have raced the expiry.
+			mu.Lock()
+			moving := seen || time.Now().Before(uploadDeadline)
+			mu.Unlock()
+			if moving {
+				continue
+			}
 			result = attemptStalled
 			break waitFirst
 		case <-upEnd:

@@ -304,7 +304,7 @@ async function boxes(page, selector) {
     await page.fill('#resolver', 'dns.example:53');
     await page.click('#resolverTypeRow');
     await page.locator('#pickerList .pickerRow', { hasText: 'TLS (DoT)' }).click();
-    await pickMode('TunnelKit');
+    await pickMode('RagnarDNS');
     assert(await page.isVisible('#sessionTuning') && !await page.isVisible('#bondRow'), `${tag}: manual settings replace bonding`);
     await page.fill('#kcpWindow', '256');
     await page.fill('#qnameLimit', '190');
@@ -314,7 +314,7 @@ async function boxes(page, selector) {
     await page.fill('#ednsSize', '1232');
     await pickMode('Adaptive');
     assert(await page.isVisible('#bondRow') && !await page.isVisible('#sessionTuning'), `${tag}: restore adaptive controls`);
-    await pickMode('TunnelKit');
+    await pickMode('RagnarDNS');
     await page.locator('#editorDialog .editorBody').evaluate((el) => { el.scrollTop = 0; });
     await page.click('#save');
     await page.waitForFunction(() => !document.querySelector('#editorDialog').open);
@@ -325,7 +325,7 @@ async function boxes(page, selector) {
     assert(saved && saved[1].mux === false, `${tag}: saved SlowDNS profile keeps muxing off (${saved && JSON.stringify(saved[1].mux)})`);
     await page.locator('.configRow .rowActions button').first().click();
     await page.waitForSelector('#editorDialog[open]');
-    assert(await page.textContent('#sessionModeValue') === 'TunnelKit' && await page.inputValue('#ednsSize') === '1232', `${tag}: saved mode and tuning reopen`);
+    assert(await page.textContent('#sessionModeValue') === 'RagnarDNS' && await page.inputValue('#ednsSize') === '1232', `${tag}: saved mode and tuning reopen`);
     assert(await page.locator('#editorDialog .editorBody').evaluate(el => el.scrollWidth <= el.clientWidth + 1), `${tag}: tuning fits the viewport`);
     await pickMode('Adaptive');
     await page.click('#dnsSettings summary');
@@ -342,6 +342,50 @@ async function boxes(page, selector) {
     await page.click('#tabXray');
     assert(await page.isVisible('#addConfig') && !await page.isVisible('#openvpnPanel'), `${tag}: return to Xray`);
     assert(pageErrors.length === 0, `${tag}: no uncaught JS errors ` + pageErrors.join('; '));
+    await context.close();
+  }
+
+  // A dashboard pin and imported SSH credentials survive editing without appearing in the form.
+  {
+    const ssh = {
+      id: 'p1', name: 'SSH test', mode: 'slowdns', username: 'demo', sessions: 2,
+      privateKey: 'test key', keyPassphrase: 'test passphrase', ns: 'n.example.org',
+      pubkey: 'a'.repeat(64), resolver: 'dns.example.org', sessionMode: 'tunnelkit',
+    };
+    const online = statusOnline({ mode: 'slowdns' });
+    const pin = 'SHA256:' + 'A'.repeat(43);
+    online.stats.lanes[0].hostKey = pin;
+    let status = online;
+    const { context, page, pageErrors, calls } = await openPage(browser, base, { width: 360, height: 740 }, {
+      api: (op, data) => {
+        if (op === 'profiles') return [ssh];
+        if (op === 'status') return status;
+        if (op === 'save') { status = statusIdle(); return [data]; }
+        return {};
+      },
+    });
+    await page.click('#pinHostKey');
+    await page.click('.configRow button[title="Edit"]');
+    assert(await page.isVisible('#password') && await page.isVisible('#pubkey') &&
+      !await page.locator('#privateKey, #keyPassphrase, #fingerprint').count(), 'SSH: password and SlowDNS public key remain, SSH key fields removed');
+    assert(await page.textContent('#sessionModeValue') === 'RagnarDNS', 'SSH: legacy session mode opens as RagnarDNS');
+    await page.fill('#name', 'Edited SSH');
+    await page.click('#save');
+    await page.waitForSelector('#editorDialog[open]', { state: 'detached' });
+    const edited = calls.filter(([op]) => op === 'save').pop()[1];
+    assert(edited.name === 'Edited SSH' && edited.fingerprint === pin && edited.privateKey === ssh.privateKey &&
+      edited.keyPassphrase === ssh.keyPassphrase, 'SSH: saving edits preserves dashboard pin and imported keys');
+    await page.click('#addConfig');
+    await page.click('#addManual');
+    await page.fill('#name', 'New SSH');
+    await page.fill('#host', 'ssh.example.org');
+    await page.fill('#username', 'demo');
+    await page.fill('#password', 'demo');
+    await page.click('#save');
+    await page.waitForSelector('#editorDialog[open]', { state: 'detached' });
+    const fresh = calls.filter(([op]) => op === 'save').pop()[1];
+    assert(fresh.name === 'New SSH' && !fresh.fingerprint && !fresh.privateKey && !fresh.keyPassphrase, 'SSH: new profiles do not inherit previous credentials');
+    assert(!pageErrors.length, 'SSH: no uncaught JS errors ' + pageErrors.join('; '));
     await context.close();
   }
 

@@ -1,0 +1,44 @@
+package main
+
+import (
+	"errors"
+	"io"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/xtaci/smux"
+)
+
+func TestSilentSessionReleasesListener(t *testing.T) {
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	// The peer consumes writes but sends nothing back. Let smux itself
+	// declare the transport dead while the client waits for local traffic.
+	client, peer := net.Pipe()
+	defer peer.Close()
+	go io.Copy(io.Discard, peer)
+	cfg := smux.DefaultConfig()
+	cfg.Version = 2
+	cfg.KeepAliveInterval = 10 * time.Millisecond
+	cfg.KeepAliveTimeout = 50 * time.Millisecond
+	sess, err := smux.Client(client, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	exited := make(chan error, 1)
+	go func() { exited <- serveSMUX(ln, sess, 1) }()
+	select {
+	case err := <-exited:
+		if !sess.IsClosed() || !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("unexpected listener exit: %v, session closed: %t", err, sess.IsClosed())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("client kept accepting local connections after smux timed out")
+	}
+}

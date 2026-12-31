@@ -243,6 +243,122 @@ func TestSlowProbeWhileTrafficMovesKeepsLane(t *testing.T) {
 	})
 }
 
+// When SSH stops replying, a local writer can fill the channel and tunnel
+// buffers. Those bytes must neither mask a timeout nor skip the next check.
+func TestSilentSSHStopsTakingStreamsAndRetires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &Run{scope: newScope(t.Context())}
+		defer r.Close()
+		first, other := &session{id: 1}, &session{id: 2}
+		r.lanes = []*session{first, other}
+		var probes atomic.Int32
+		lane := &laneRun{scope: newScope(r.ctx), ssh: &sshTransport{}, nudge: make(chan struct{}, 1)}
+		lane.health = func(ctx context.Context) error {
+			probes.Add(1)
+			first.up.Add(128 * 1024)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		first.active.Store(1)
+		first.publish("online", aggregate.Direct, lane)
+		other.publish("online", aggregate.Direct, &laneRun{})
+		for _, slot := range r.lanes {
+			slot.woken.Store(true)
+		}
+		r.wg.Go(func() { first.monitor(r, lane); lane.Close(); first.publish("reconnecting", nil, nil) })
+		synctest.Wait()
+		first.sampleRate(time.Now())
+		time.Sleep(time.Second)
+		first.up.Add(1024 * 1024)
+		first.sampleRate(time.Now())
+		time.Sleep(28 * time.Second)
+		synctest.Wait()
+		if routes := r.liveLanes(); len(routes) != 1 || routes[0].Load() != 0 || probes.Load() != 1 {
+			t.Fatalf("wanted only the healthy session after a timeout: %d routes, %d checks", len(routes), probes.Load())
+		}
+		other.publish("reconnecting", nil, nil)
+		if routes := r.liveLanes(); len(routes) != 1 || routes[0].Load() != 1 {
+			t.Fatal("lost the last available route after only one failed probe")
+		}
+		other.publish("online", aggregate.Direct, &laneRun{})
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if st := r.Stats(); probes.Load() != 2 || st.Online != 1 || st.Lanes[0].State != "reconnecting" || st.Up == 0 {
+			t.Fatalf("stalled upload did not recover independently: %d checks, %+v", probes.Load(), st)
+		}
+	})
+}
+
+// Failed user pings stay visible, but a delayed keepalive or further SSH
+// data must prevent a busy connection from being discarded or sidelined.
+func TestSSHProgressDuringSlowPing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &Run{scope: newScope(t.Context())}
+		defer r.Close()
+		slot := &session{id: 1, manual: make(chan struct{}, 1)}
+		r.lanes = []*session{slot}
+		lane := &laneRun{scope: newScope(r.ctx), ssh: &sshTransport{}}
+		var probes atomic.Int32
+		lane.health = func(ctx context.Context) error {
+			if probes.Add(1) == 1 {
+				time.Sleep(350 * time.Millisecond)
+				return nil
+			}
+			lane.ssh.received.Add(64) // server window adjustment
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		slot.publish("online", aggregate.Direct, lane)
+		r.wg.Go(func() { slot.monitor(r, lane); lane.Close() })
+		slot.queuePing()
+		time.Sleep(time.Second)
+		slot.queuePing()
+		time.Sleep(49 * time.Second)
+		synctest.Wait()
+		if probes.Load() < 4 || slot.stall() != 0 || lane.ctx.Err() != nil || slot.latency() != 350 {
+			t.Fatalf("live session penalized after a slow probe: checks=%d rtt=%d", probes.Load(), slot.latency())
+		}
+		if ping := r.Stats().Lanes[0].PingMs; ping == nil || *ping != -1 {
+			t.Fatal("dashboard should still report the requested ping timeout")
+		}
+		time.Sleep(12 * time.Second)
+		if slot.latency() != 0 {
+			t.Fatal("old measurement still influencing stream routing")
+		}
+	})
+}
+
+func TestCongestedIdleSSHStillChecksAndRejoins(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &Run{scope: newScope(t.Context())}
+		defer r.Close()
+		r.congested.Store(true)
+		slot := &session{id: 1}
+		lane := &laneRun{scope: newScope(r.ctx), ssh: &sshTransport{}}
+		var probes atomic.Int32
+		lane.health = func(ctx context.Context) error {
+			if probes.Add(1) == 1 {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		}
+		slot.publish("online", aggregate.Direct, lane)
+		r.wg.Go(func() { slot.monitor(r, lane); lane.Close() })
+		synctest.Wait()
+		time.Sleep(69 * time.Second)
+		synctest.Wait()
+		if probes.Load() != 1 || slot.stall() == 0 {
+			t.Fatal("idle session was never checked under sustained congestion")
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if probes.Load() != 2 || slot.stall() != 0 || lane.ctx.Err() != nil {
+			t.Fatal("a recovered session was not restored after a successful recheck")
+		}
+	})
+}
+
 func TestPartialStartupAndStop(t *testing.T) {
 	f := newSSHLaneServer(t)
 	f.reject.Store(1) // The first session fails; the next configured session takes over.

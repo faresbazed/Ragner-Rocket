@@ -8,6 +8,7 @@ lib/ in the APK; package notices/ under assets/.
 """
 
 import argparse
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -32,6 +33,23 @@ SLIP_URL = 'https://codeload.github.com/Mygod/slipstream-rust/tar.gz/refs/tags/v
 PICO_URL = 'https://codeload.github.com/Mygod/slipstream-picoquic/tar.gz/d4a865c54929cfeb2a61902a0340b8758ad5492e'
 TLS_URL = 'https://codeload.github.com/h2o/picotls/tar.gz/5a4461d8a3948d9d26bf861e7d90cb80d8093515'
 TEST_URL = 'https://codeload.github.com/h2o/picotest/tar.gz/a99858e0c33b97b24cd09ceae729f2be33ec01e1'
+
+
+def dnstt_stamp(binary):
+    # Bind each staged ABI to its exact binary, pinned source, build recipe,
+    # patch and templates. A flag name alone cannot identify a behavior fix.
+    script = Path(__file__)
+    digest = hashlib.sha256(binary.parent.name.encode())
+    for item in [script, script.with_name('dnstt_patch.py'), *sorted(script.with_name('dnstt').iterdir()), binary]:
+        if item.is_file():
+            digest.update(item.name.encode() + b'\0')
+            digest.update(hashlib.sha256(item.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def current_dnstt(binary):
+    stamp = binary.with_suffix('.sha256')
+    return binary.is_file() and stamp.is_file() and stamp.read_bytes() == dnstt_stamp(binary).encode()
 
 
 def extract(cache, directory, url, digest):
@@ -78,10 +96,11 @@ def build(args, work):
                         '-o', work / 'dnstt-client', './dnstt-client'], cwd=dnstt, check=True,
                        env={**env, 'GOOS': 'android', 'GOARCH': goarch, 'CGO_ENABLED': '1',
                             'GOTOOLCHAIN': 'go1.26.0'})
-        stage(dest / 'libdnstt.so', (work / 'dnstt-client').read_bytes(), machine)
-    (args.out / 'notices').mkdir(exist_ok=True)
-    shutil.copyfile(Path(__file__).with_name('dnstt') / 'LICENSE-quic-go.txt',
-                    args.out / 'notices/LICENSE-quic-go.txt')
+        binary = dest / 'libdnstt.so'
+        stage(binary, (work / 'dnstt-client').read_bytes(), machine)
+        binary.with_suffix('.sha256').write_text(dnstt_stamp(binary))
+    shutil.copyfile(dnstt / 'COPYING', notices / 'LICENSE-dnstt.txt')
+    shutil.copyfile(Path(__file__).with_name('dnstt') / 'LICENSE-quic-go.txt', notices / 'LICENSE-quic-go.txt')
     if args.dnstt_only:
         return
     slip = extract(args.cache, work / 'slip', SLIP_URL,
@@ -100,7 +119,6 @@ def build(args, work):
   "-DOPENSSL_CRYPTO_LIBRARY=${OPENSSL_ROOT_DIR}/lib/libcrypto.a"
   "-DOPENSSL_SSL_LIBRARY=${OPENSSL_ROOT_DIR}/lib/libssl.a"
   "-DFETCHCONTENT_SOURCE_DIR_PICOTLS=${PICOTLS_SRC}"''', 1))
-    shutil.copyfile(dnstt / 'COPYING', notices / 'LICENSE-dnstt.txt')
     shutil.copyfile(slip / 'LICENSE', notices / 'LICENSE-slipstream.txt')
     shutil.copyfile(pico / 'LICENSE', notices / 'LICENSE-picoquic.txt')
     (notices / 'LICENSE-OpenSSL.txt').write_bytes(verified(

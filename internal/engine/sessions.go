@@ -59,9 +59,15 @@ type laneRun struct {
 	dnsStats *dnsStats
 	*scope
 	health, ping probe
-	udpEndpoint  string
-	stderr       *ring
-	hostKey      atomic.Value
+	ssh          *sshTransport
+	// Failure reports, including late results from hedged dials, belong to
+	// this connection only. A replacement starts with a clean health record.
+	nudge       chan struct{}
+	failUntil   atomic.Int64
+	suspect     atomic.Bool
+	udpEndpoint string
+	stderr      *ring
+	hostKey     atomic.Value
 	// Latest KCP queue signal from the patched dnstt-client
 	// ("kcp window N (srtt Xms, baseline Yms)").
 	srttMs, baseMs, srttAt atomic.Int64
@@ -118,7 +124,6 @@ type session struct {
 	current          aggregate.Dial
 	udp              *aggregate.UDPLane
 	manual           chan struct{}
-	nudge            chan struct{}
 	start            chan struct{}
 	woken            atomic.Bool
 	up, down, active atomic.Int64
@@ -129,16 +134,16 @@ type session struct {
 	// priority counts DNS lookup streams active on the lane; bulk streams
 	// steer away from a lane that is serving them.
 	priority atomic.Int64
-	// rttMs is the last successful probe's round trip, a fallback baseline
-	// when auto-ping has never measured the lane.
-	rttMs     atomic.Int64
+	// Recent remote measurement for routing, separate from the dashboard's
+	// last requested ping. Protected by mu.
+	probeMs   int64
+	probeAt   time.Time
 	lane      atomic.Pointer[laneRun]
 	hostKey   atomic.Value
 	rateMu    sync.Mutex
 	rateBps   int64
 	rateAt    time.Time
 	rateBytes int64
-	failUntil atomic.Int64
 }
 
 // wake lets a standby session begin its first connection attempt.
@@ -153,10 +158,13 @@ func (s *session) wake() bool {
 // noteFailure wakes the health monitor early when a stream could not be
 // dialed through this session, and makes the scheduler avoid the lane for a
 // short while so new streams do not keep falling into it.
-func (s *session) noteFailure() {
-	s.failUntil.Store(time.Now().Add(5 * time.Second).UnixNano())
+func (l *laneRun) noteFailure() {
+	if l == nil {
+		return
+	}
+	l.failUntil.Store(time.Now().Add(5 * time.Second).UnixNano())
 	select {
-	case s.nudge <- struct{}{}:
+	case l.nudge <- struct{}{}:
 	default:
 	}
 }
@@ -190,9 +198,8 @@ func (s *session) sampleRate(now time.Time) int64 {
 	return s.rateBps
 }
 
-// busy reports whether the lane is moving real traffic right now. Health and
-// auto-ping probes are skipped while it is: a probe competes for the same DNS
-// resolver queue and a busy lane is alive by definition.
+// busy reports a high recent application rate. Buffered uploads alone do
+// not show that SSH is still receiving data from the server.
 func (s *session) busy(now time.Time) bool {
 	return s.sampleRate(now) >= 80*1024
 }
@@ -201,26 +208,24 @@ func (s *session) busy(now time.Time) bool {
 // negative when the probe failed).
 func (s *session) latency() int64 {
 	s.mu.Lock()
-	pm := s.pingMs
+	ms, at := s.probeMs, s.probeAt
 	s.mu.Unlock()
-	if pm != nil {
-		return *pm
+	if !at.IsZero() && time.Since(at) <= time.Minute {
+		return ms
 	}
-	// Without an auto-ping measurement, the KCP smoothed RTT of a SlowDNS
-	// lane or the last health probe is still a usable baseline for ranking,
-	// the dial hedge and the stall watchdog.
+	// A stale ping must not outweigh current KCP measurements.
 	if l := s.lane.Load(); l != nil {
-		if v := l.srttMs.Load(); v > 0 {
+		if v := l.srttMs.Load(); v > 0 && time.Since(time.Unix(0, l.srttAt.Load())) <= windowFreshFor {
 			return v
 		}
 	}
-	return s.rttMs.Load()
+	return 0
 }
 
 // stall is the scheduler's extra penalty for a lane that recently failed a
 // dial or timed out a probe.
 func (s *session) stall() int64 {
-	if time.Now().UnixNano() < s.failUntil.Load() {
+	if l := s.lane.Load(); l != nil && (l.suspect.Load() || time.Now().UnixNano() < l.failUntil.Load()) {
 		return 1
 	}
 	return 0
@@ -304,11 +309,13 @@ func (r *Run) liveLanes() []aggregate.Lane {
 	r.ensureWidth()
 	now := time.Now()
 	live := make([]aggregate.Lane, 0, len(r.lanes))
+	var suspect []aggregate.Lane
+	healthy := false
 	var release sync.Once
 	done := func() { release.Do(func() { r.demand.Add(-1) }) }
 	for _, s := range r.lanes {
 		s.mu.Lock()
-		cur := s.current
+		cur, generation := s.current, s.lane.Load()
 		st := s.state
 		s.mu.Unlock()
 		online := cur != nil
@@ -324,7 +331,7 @@ func (r *Run) liveLanes() []aggregate.Lane {
 		if !online {
 			dial = sess.awaitOnline
 		}
-		live = append(live, aggregate.Lane{
+		candidate := aggregate.Lane{
 			Dial: func(ctx context.Context, addr string) (net.Conn, error) {
 				done()
 				sess.dialing.Add(1)
@@ -335,10 +342,21 @@ func (r *Run) liveLanes() []aggregate.Lane {
 			Rate:     func() int64 { return sess.sampleRate(time.Now()) },
 			Latency:  sess.latency,
 			Stall:    sess.stall,
-			Failed:   sess.noteFailure,
+			Failed:   generation.noteFailure,
 			Priority: func() int { return int(sess.priority.Load()) },
-		})
+		}
+		if generation != nil && generation.suspect.Load() {
+			suspect = append(suspect, candidate)
+		} else {
+			live = append(live, candidate)
+			healthy = healthy || online
+		}
 		sess.sampleRate(now)
+	}
+	// Keep a last route while a replacement is still starting. Both modes
+	// skip a failed transport check once there is a healthy sibling.
+	if !healthy {
+		live = append(live, suspect...)
 	}
 	if len(live) == 0 {
 		done()
@@ -487,13 +505,13 @@ func (r *Run) SetAutoPing(on bool) {
 	}
 }
 
-// Adaptive SlowDNS pools or bonds all resolvers. TunnelKit and Slipstream
+// Adaptive SlowDNS pools or bonds all resolvers. RagnarDNS and Slipstream
 // assign each session a single resolver, wrapping around the list.
 func (q plan) forSession(index int) (plan, string) {
 	if len(q.resolvers) == 0 {
 		return q, ""
 	}
-	if q.dns && q.SessionMode != tunnelKitMode && len(q.resolvers) > 1 {
+	if q.dns && q.SessionMode != ragnarDNSMode && len(q.resolvers) > 1 {
 		q.Resolver, q.resolverFlag = q.resolvers[0].address, q.resolvers[0].flag
 		if q.bond {
 			return q, fmt.Sprintf("%s +%d bonded", q.resolvers[0].display(), len(q.resolvers)-1)
@@ -519,7 +537,7 @@ func (r *Run) startSessions(q plan, certPath string) error {
 	r.lanes = make([]*session, q.Sessions)
 	for i := range r.lanes {
 		lanePlan, label := q.forSession(i)
-		s := &session{id: i + 1, state: "standby", resolver: label, manual: make(chan struct{}, 1), nudge: make(chan struct{}, 1), start: make(chan struct{})}
+		s := &session{id: i + 1, state: "standby", resolver: label, manual: make(chan struct{}, 1), start: make(chan struct{})}
 		r.lanes[i] = s
 		r.wg.Go(func() { s.supervise(r, lanePlan, certPath, first, signalReady) })
 	}
@@ -528,7 +546,7 @@ func (r *Run) startSessions(q plan, certPath string) error {
 	// demand, or as soon as this one fails, instead of making startup wait
 	// for every server handshake.
 	r.wake(r.lanes[0])
-	if q.dns && q.SessionMode == tunnelKitMode {
+	if q.dns && q.SessionMode == ragnarDNSMode {
 		for _, lane := range r.lanes[1:] {
 			r.wake(lane)
 		}
@@ -563,6 +581,7 @@ func (s *session) publish(state string, dial aggregate.Dial, lane *laneRun) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.state, s.current, s.pingMs = state, dial, nil
+	s.probeMs, s.probeAt = 0, time.Time{}
 	s.udp = nil
 	s.lane.Store(lane)
 	if lane != nil {
@@ -587,7 +606,7 @@ func (s *session) supervise(r *Run, q plan, certPath string, first chan<- error,
 	}
 	backoff := 500 * time.Millisecond
 	for r.ctx.Err() == nil {
-		lane := &laneRun{scope: newScope(r.ctx)}
+		lane := &laneRun{scope: newScope(r.ctx), nudge: make(chan struct{}, 1)}
 		ctx, cancel := context.WithTimeout(lane.ctx, 50*time.Second)
 		dial, err := lane.startLane(ctx, q, s.id-1, certPath, &r.noBond)
 		if err == nil {
@@ -616,6 +635,9 @@ func (s *session) supervise(r *Run, q plan, certPath string, first chan<- error,
 			started := time.Now()
 			s.monitor(r, lane)
 			s.publish("reconnecting", nil, nil)
+			if r.ctx.Err() == nil && r.Stats().Online == 0 {
+				r.wakeNext()
+			}
 			if time.Since(started) >= time.Minute {
 				backoff = 500 * time.Millisecond
 			}
@@ -632,36 +654,54 @@ func (s *session) supervise(r *Run, q plan, certPath string, first chan<- error,
 }
 
 func (s *session) monitor(r *Run, lane *laneRun) {
+	// SSH can verify the remote end, including window updates during an
+	// upload. Other transports use a local health probe and their own
+	// transport watchdog; never retire them on an external site's failure.
+	progress := func() int64 { return s.up.Load() + s.down.Load() }
+	if lane.ssh != nil {
+		progress = lane.ssh.received.Load
+	}
+	lastProgress := progress()
+	lastCheck := time.Now()
 	health := time.NewTicker(20 * time.Second)
 	auto := time.NewTicker(15 * time.Second)
 	defer health.Stop()
 	defer auto.Stop()
-	failures := 0
+	var retry <-chan time.Time
 	for {
 		check := lane.health
 		measure := true
 		select {
 		case <-lane.Done():
 			return
-		case <-s.nudge:
-			// A stream just failed on this session; check it now instead of
-			// waiting for the next scheduled tick.
-			measure = false
-		case <-health.C:
-			// While the lane is moving traffic, the traffic itself proves it is
-			// alive. A separate probe would only queue behind it on the resolver.
-			if s.busy(time.Now()) {
-				failures = 0
+		case <-lane.nudge:
+			// Coalesce bursts of failed streams on the same transport.
+			if retry != nil {
 				continue
 			}
-			// While the resolver queue is inflated, an idle lane's periodic
-			// keepalive is dropped instead of adding load to the queue.
-			if r.congested.Load() && s.active.Load() == 0 {
+			measure = false
+		case <-retry:
+			retry = nil
+			measure = false
+		case <-health.C:
+			now := time.Now()
+			if retry != nil {
 				continue
+			}
+			if !lane.suspect.Load() {
+				if current := progress(); current != lastProgress && s.busy(now) {
+					lastProgress = current
+					lastCheck = now
+					continue
+				}
+				// Thin idle keepalives under load, but never suspend them forever.
+				if r.congested.Load() && s.active.Load()+s.dialing.Load() == 0 && now.Sub(lastCheck) < time.Minute {
+					continue
+				}
 			}
 			measure = false
 		case <-auto.C:
-			if !r.autoPing.Load() || s.busy(time.Now()) {
+			if !r.autoPing.Load() || retry != nil || s.busy(time.Now()) {
 				continue
 			}
 			if r.congested.Load() && s.active.Load() == 0 {
@@ -669,8 +709,6 @@ func (s *session) monitor(r *Run, lane *laneRun) {
 			}
 		case <-s.manual:
 		}
-		// Xray has an on-demand upstream; use an actual tunneled request for
-		// latency. An unavailable external site must not tear down its engine.
 		external := measure && lane.ping != nil
 		if external {
 			check = lane.ping
@@ -678,32 +716,39 @@ func (s *session) monitor(r *Run, lane *laneRun) {
 		if check == nil {
 			continue
 		}
-		before := s.up.Load() + s.down.Load()
+		before := progress()
 		ms, err := timedProbe(lane.ctx, 8*time.Second, check)
-		if err != nil && !measure && s.up.Load()+s.down.Load() > before {
-			// The lane started carrying data while the probe was in flight; a
-			// slow DNS tunnel is then expected to delay the probe. Count the
-			// lane as alive instead of tearing down a working connection.
-			err = nil
-			ms = 1
-		}
-		if err == nil && ms > 0 {
-			s.rttMs.Store(ms)
-		}
-		if measure {
+		// Local SOCKS checks do not measure the remote trip. An SSH
+		// keepalive does, so a successful recheck supersedes a failed ping.
+		if measure || lane.ssh != nil && err == nil {
 			s.mu.Lock()
-			s.pingMs = &ms
+			if measure {
+				s.pingMs = &ms
+			}
+			if external || err == nil {
+				s.probeMs, s.probeAt = ms, time.Now()
+			}
 			s.mu.Unlock()
 		}
-		if !external {
-			if err == nil {
-				failures = 0
-			} else {
-				failures++
-				if failures >= 2 {
-					return
-				}
-			}
+		if external {
+			continue
+		}
+		lastCheck = time.Now()
+		current := progress()
+		// Incoming data during a slow probe or between failed probes proves
+		// the transport is live, but isn't a round-trip measurement.
+		alive := err == nil || current != before || lane.suspect.Load() && current != lastProgress
+		lastProgress = current
+		if alive {
+			lane.suspect.Store(false)
+			retry = nil
+			continue
+		}
+		if lane.suspect.Swap(true) {
+			return
+		}
+		if lane.ssh != nil {
+			retry = time.After(2 * time.Second)
 		}
 	}
 }
@@ -721,11 +766,8 @@ func (s *session) track(lifetime context.Context, dial aggregate.Dial) aggregate
 		stop()
 		cancel()
 		if err != nil {
-			// A hedged dial cancelled because a sibling won is not this
-			// session's failure; a real error or timeout is.
-			if lifetime.Err() == nil && !errors.Is(err, context.Canceled) {
-				s.noteFailure()
-			}
+			// aggregate reports real failures once via the generation's Failed
+			// callback, excluding cancellations when another attempt wins.
 			return nil, err
 		}
 		if err = lifetime.Err(); err != nil {

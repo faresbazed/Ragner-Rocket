@@ -464,6 +464,25 @@ def patch_client_main(text):
     )
     text = _sub_once(
         text,
+        r'\tdefer sess\.Close\(\)\n',
+        '''\treturn serveSMUX(ln, sess, conn.GetConv())
+}
+
+func serveSMUX(ln *net.TCPListener, sess *smux.Session, conv uint32) error {
+\tdefer sess.Close()
+\t// Accept can outlive a timed-out session. Release it so the app sees
+\t// the client exit and replaces this lane, even with no new local dials.
+\tgo func() {
+\t\t<-sess.CloseChan()
+\t\tln.Close()
+\t}()
+''',
+        'close the local listener on smux shutdown',
+    )
+    text = _sub_once(text, r'handle\(local\.\(\*net\.TCPConn\), sess, conn\.GetConv\(\)\)',
+                     'handle(local.(*net.TCPConn), sess, conv)', 'smux conversation ID')
+    text = _sub_once(
+        text,
         r'\t// Iterate over the remote resolver address options and select one and\n'
         r'\t// only one\.\n'
         r'\tvar remoteAddr net\.Addr\n'
@@ -584,7 +603,7 @@ def apply(root):
     wire = _sub_once(wire, 'pollTimer := time.NewTimer\\(pollDelay\\)',
                      'pollTimer := time.NewTimer(pollDelay)\n\tdefer pollTimer.Stop()', 'timer cleanup')
     resources = Path(__file__).with_name('dnstt')
-    for name in ('paths.go', 'paths_test.go'):
+    for name in ('paths.go', 'paths_test.go', 'session_test.go'):
         shutil.copyfile(resources / (name + '.txt'), main.with_name(name))
     # Pin the QUIC dependency and its transitive checksums for both builds.
     for name in ('go.mod', 'go.sum'):

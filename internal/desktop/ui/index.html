@@ -223,10 +223,6 @@
                     <i data-icon="eye"></i>
                   </button>
                 </div>
-                <div class="row">
-                  <label for="fingerprint">Host key</label>
-                  <input id="fingerprint" spellcheck="false" placeholder="SHA256:… (learned if blank)" />
-                </div>
                 <div class="row switchRow" id="sshSslRow">
                   <label for="sshSsl">SSL</label>
                   <label class="switch"><input type="checkbox" id="sshSsl" /><span></span></label>
@@ -245,14 +241,6 @@
                   <span class="rowLabel">Transport</span>
                   <span class="rowValue"><span id="transportValueSsh">Direct</span><i data-icon="chevron-right"></i></span>
                 </button>
-                <div class="row stack">
-                  <label for="privateKey">Private key</label>
-                  <textarea id="privateKey" rows="3" spellcheck="false" placeholder="Optional · OpenSSH private key"></textarea>
-                </div>
-                <div class="row">
-                  <label for="keyPassphrase">Passphrase</label>
-                  <input id="keyPassphrase" type="password" autocomplete="new-password" placeholder="Optional" />
-                </div>
               </div>
 
               <div class="group" id="dnsGroup">
@@ -672,7 +660,7 @@
         <p>
           Adaptive starts one session and adds more on demand up to your chosen limit. New
           streams avoid a session carrying heavy traffic or with a slow ping, and probes pause while a
-          session is busy. In SlowDNS, TunnelKit starts all sessions immediately and rotates new connections across them.
+          session is busy. In SlowDNS, RagnarDNS starts all sessions immediately and rotates new connections across them.
         </p>
         <h3>UDP and DNS</h3>
         <p>

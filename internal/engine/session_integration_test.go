@@ -86,7 +86,9 @@ func TestSlowDNSIndependentRecovery(t *testing.T) {
 		}
 	}()
 
-	p := Profile{Mode: "slowdns", Port: freePort(t), Sessions: 2, Username: "demo", Password: "demo", Fingerprint: ssh.FingerprintSHA256(signer.PublicKey())}
+	// Start both sessions before opening any streams, then rotate new ones.
+	p := Profile{Mode: "slowdns", Port: freePort(t), Sessions: 2, SessionMode: ragnarDNSMode,
+		Username: "demo", Password: "demo", Fingerprint: ssh.FingerprintSHA256(signer.PublicKey())}
 	dnsServer(t, ctx, &p, ln.Addr().String())
 	r, err := Start(ctx, p)
 	if err != nil {

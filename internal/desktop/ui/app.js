@@ -61,7 +61,7 @@ const HEADER_TYPES = ['none', 'srtp', 'utp', 'wechat-video', 'dtls', 'wireguard'
 
 const SESSION_MODES = [
   { value: 'adaptive', label: 'Adaptive', sub: 'Start one session and add more as needed. Prefer less busy sessions.' },
-  { value: 'tunnelkit', label: 'TunnelKit', sub: 'Start all sessions immediately. Rotate connections and tune DNS manually.' },
+  { value: 'tunnelkit', label: 'RagnarDNS', sub: 'Start all sessions immediately. Rotate connections and tune DNS manually.' },
 ];
 const DNS_SWITCHES = ['autoEdns', 'adaptivePoll', 'rankDns', 'dnsQuic'];
 const TUNING_DEFAULTS = { kcpWindow: 512, qnameLimit: 255, ednsSize: 0, pollMs: 500, pollMaxMs: 10000, pollBurst: 16 };
@@ -500,6 +500,12 @@ function draftFromProfile(p, isFull) {
     // profile using the optional Slipstream tunnel, so it stays editable.
     if (['ssh', 'tls', 'ws', 'slowdns', 'slipstream-ssh', 'slipstream'].includes(p.mode)) {
       draft.type = 'ssh';
+      // Keep imported credentials and host pins out of the form, but retain them on save.
+      draft.sshKeys = {
+        privateKey: p.privateKey || '',
+        keyPassphrase: p.keyPassphrase || '',
+        fingerprint: p.fingerprint || '',
+      };
       draft.sshTransport = p.mode === 'ws' ? 'websocket' : 'direct';
       draft.sshTls = p.tls === 'on' || (p.tls !== 'off' && ['tls', 'ws'].includes(p.mode)) ? 'on' : 'off';
       draft.dnsTunnel = p.mode === 'slowdns' ? 'slowdns' : ['slipstream-ssh', 'slipstream'].includes(p.mode) ? 'slipstream' : 'none';
@@ -605,7 +611,7 @@ function renderSummary() {
   $('resolverTypeRow').hidden = $('dnsSettings').hidden = !slowdns;
   $('resolverTypeValue').textContent = DNS_TYPES.find(t => t.value === dnsType).label;
   $('sessionModeRow').hidden = !slowdns;
-  $('sessionModeValue').textContent = manual ? 'TunnelKit' : 'Adaptive';
+  $('sessionModeValue').textContent = SESSION_MODES.find(mode => mode.value === draft.sessionMode).label;
   $('sessionTuning').hidden = !manual || quic;
   for (const key of Object.keys(TUNING_DEFAULTS)) $(key).disabled = ['qnameLimit','kcpWindow'].includes(key) ? !manual || quic : !slowdns;
   $('ednsSize').disabled = !slowdns || $('autoEdns').checked;
@@ -1008,9 +1014,7 @@ function buildProfile() {
     p.sshPort = toInt($('sshPort').value, 22) || 22;
     p.username = $('username').value.trim();
     p.password = $('password').value;
-    p.privateKey = $('privateKey').value;
-    p.keyPassphrase = $('keyPassphrase').value;
-    p.fingerprint = $('fingerprint').value.trim();
+    Object.assign(p, draft.sshKeys);
     p.sni = $('sniSsh').value.trim();
     p.tls = draft.sshTls;
     p.allowInsecure = $('allowInsecureSsh').checked;
@@ -2078,7 +2082,6 @@ $('resolver').oninput = renderSummary;
 $('pinHostKey').onclick = async () => {
   const key = $('pinHostKey').dataset.key;
   if (!key) return;
-  $('fingerprint').value = key;
   $('hostKeyNote').hidden = true;
   const profile = saved.find((p) => p.id && p.id === (info.active || selectedID)) || chosenProfile();
   if (!profile) return notice('Connect the profile and pin the key after saving it.');

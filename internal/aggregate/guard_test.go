@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -182,6 +183,65 @@ func TestPreFirstByteWatchdogReplays(t *testing.T) {
 	if stalledDials.Load() != 1 || goodDials.Load() != 1 {
 		t.Fatalf("dials: stalled=%d good=%d, want 1 and 1", stalledDials.Load(), goodDials.Load())
 	}
+}
+
+// A server may wait for the entire upload before sending a response. The
+// first-byte watchdog must account for progress, even past the replay cap.
+func TestWatchdogAllowsProgressiveUpload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, app := net.Pipe()
+		upstream, server := net.Pipe()
+		defer app.Close()
+		defer server.Close()
+		var s Server
+		done := make(chan attemptResult, 1)
+		go func() {
+			result, _, _ := s.proxyAttempt(t.Context(), client, upstream, Lane{}, nil)
+			done <- result
+		}()
+		chunk := make([]byte, 32*1024)
+		for i := 0; i <= maxReplayBytes/len(chunk); i++ {
+			if _, err := app.Write(chunk); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.ReadFull(server, chunk); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			time.Sleep(preFirstByte * 3 / 4)
+			select {
+			case result := <-done:
+				t.Fatalf("watchdog stopped an active upload after %d chunks: %d", i+1, result)
+			default:
+			}
+		}
+		time.Sleep(2 * preFirstByte)
+		if _, err := server.Write([]byte("ok")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(app, chunk[:2]); err != nil || string(chunk[:2]) != "ok" {
+			t.Fatalf("upload response: %q (%v)", chunk[:2], err)
+		}
+		app.Close()
+		if result := <-done; result != attemptStreamed {
+			t.Fatalf("upload failed: %d", result)
+		}
+	})
+}
+
+func TestWatchdogBoundsBlockedReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, app := net.Pipe()
+		upstream, server := net.Pipe()
+		defer app.Close()
+		defer server.Close()
+		time.AfterFunc(time.Minute, func() { server.Close() })
+		var s Server
+		result, data, replayable := s.proxyAttempt(t.Context(), client, upstream, Lane{}, []byte("request"))
+		if result != attemptStalled || !replayable || string(data) != "request" {
+			t.Fatalf("blocked replay: result=%d, data=%q, replayable=%t", result, data, replayable)
+		}
+	})
 }
 
 // Once any response byte reached the client the stream is never replayed,

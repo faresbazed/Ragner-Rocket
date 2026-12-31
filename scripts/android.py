@@ -10,6 +10,8 @@ import sys
 import tempfile
 import zipfile
 
+from android_engines import current_dnstt
+
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / 'android'
 BRIDGE = APP / 'bridge'
@@ -95,15 +97,15 @@ def main():
         # CI only stages the pinned Xray and Slipstream binaries. Build the
         # matching DNS client in scratch space when the staged one is stale.
         dns_engines = args.engines
-        if any(not (args.engines / abi / 'libdnstt.so').is_file() or
-               b'qname-limit' not in (args.engines / abi / 'libdnstt.so').read_bytes()
-               for abi in TARGETS):
+        if any(not current_dnstt(args.engines / abi / 'libdnstt.so') for abi in TARGETS):
             dns_engines = work / 'dns-engines'
             run(sys.executable, ROOT / 'scripts/android_engines.py', '--dnstt-only',
                 '--ndk', args.ndk, '--out', dns_engines)
         assets = work / 'assets'
         shutil.copytree(ROOT / 'internal/desktop/ui', assets / 'ui')
         shutil.copytree(args.engines / 'notices', assets / 'notices')
+        if dns_engines != args.engines:
+            shutil.copytree(dns_engines / 'notices', assets / 'notices', dirs_exist_ok=True)
         notices(assets / 'notices', args.ndk)
         apk = compile_app(work, args.bt, args.jar, APP, assets)
         with zipfile.ZipFile(apk, 'a', compression=zipfile.ZIP_DEFLATED) as output:

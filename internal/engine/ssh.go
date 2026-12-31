@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/faresbazed/Ragner-Rocket/internal/aggregate"
@@ -257,6 +258,19 @@ func sshTLSMode(q plan) string {
 	}
 }
 
+// Count input below SSH's channel buffers. Even an upload-only connection
+// receives window updates from the server. A local Write proves much less.
+type sshTransport struct {
+	net.Conn
+	received atomic.Int64
+}
+
+func (c *sshTransport) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.received.Add(int64(n))
+	return n, err
+}
+
 func (r *laneRun) openSSH(ctx context.Context, q plan, dialTarget, sshTarget string, dial aggregate.Dial) (aggregate.Dial, error) {
 	raw, err := dial(ctx, dialTarget)
 	if err != nil {
@@ -315,12 +329,13 @@ func (r *laneRun) openSSH(ctx context.Context, q plan, dialTarget, sshTarget str
 				return nil
 			}
 			if seen != fp {
-				mismatch = fmt.Errorf("SSH server key mismatch; the server presented %s. If that is your server, pin the new key in the profile", seen)
+				mismatch = fmt.Errorf("SSH server key mismatch; the server presented %s. Verify the change with the server operator before creating a new profile", seen)
 				return mismatch
 			}
 			return nil
 		}}
-	conn, chans, reqs, err := ssh.NewClientConn(c, sshTarget, &cfg)
+	r.ssh = &sshTransport{Conn: c}
+	conn, chans, reqs, err := ssh.NewClientConn(r.ssh, sshTarget, &cfg)
 	if err != nil {
 		raw.Close()
 		if mismatch != nil {

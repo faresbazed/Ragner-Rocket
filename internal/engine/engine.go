@@ -21,7 +21,8 @@ import (
 	"github.com/faresbazed/Ragner-Rocket/internal/aggregate"
 )
 
-const tunnelKitMode = "tunnelkit"
+// Keep the stored value compatible with existing profiles and backups.
+const ragnarDNSMode = "tunnelkit"
 
 type Profile struct {
 	Name     string `json:"name"`
@@ -262,11 +263,11 @@ func prepare(p Profile) (plan, error) {
 	}
 	if q.ssh {
 		if p.Username == "" || p.Password == "" && p.PrivateKey == "" {
-			return q, errors.New("enter your SSH username and password or private key")
+			return q, errors.New("enter your SSH username and password")
 		}
 		if p.PrivateKey != "" {
 			if _, err := parseSSHKey(p.PrivateKey, p.KeyPassphrase); err != nil {
-				return q, errors.New("enter a valid SSH private key and passphrase")
+				return q, errors.New("invalid SSH key in this profile; check the imported credentials")
 			}
 		} else if p.KeyPassphrase != "" {
 			return q, errors.New("a key passphrase requires an SSH private key")
@@ -279,7 +280,7 @@ func prepare(p Profile) (plan, error) {
 		if p.Fingerprint != "" {
 			fp, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(p.Fingerprint, "SHA256:"))
 			if !strings.HasPrefix(p.Fingerprint, "SHA256:") || err != nil || len(fp) != 32 {
-				return q, errors.New("enter the SSH server key fingerprint (SHA256:…) or leave it blank to learn it on the first connection")
+				return q, errors.New("invalid SSH host key fingerprint in this profile")
 			}
 		}
 	}
@@ -316,7 +317,7 @@ func prepare(p Profile) (plan, error) {
 			switch p.SessionMode {
 			case "", "adaptive":
 				q.bond = p.Bond && len(q.resolvers) >= 2
-			case tunnelKitMode:
+			case ragnarDNSMode:
 				if q.KCPWindow == 0 {
 					q.KCPWindow = 512
 				}
@@ -336,7 +337,7 @@ func prepare(p Profile) (plan, error) {
 					return q, fmt.Errorf("choose a QNAME limit from %d to 255 bytes for this domain", minName)
 				}
 			default:
-				return q, errors.New("choose Adaptive or TunnelKit for SlowDNS sessions")
+				return q, errors.New("choose Adaptive or RagnarDNS for SlowDNS sessions")
 			}
 		}
 		if q.slip || p.DNSQUIC {
@@ -438,7 +439,7 @@ func Start(ctx context.Context, p Profile) (*Run, error) {
 		r.Close()
 		return nil, err
 	}
-	r.server.RoundRobin = q.dns && q.SessionMode == tunnelKitMode
+	r.server.RoundRobin = q.dns && q.SessionMode == ragnarDNSMode
 	r.server.LiveLanes = r.liveLanes
 	if q.allowsUDP() {
 		r.server.UDPLanes = r.liveUDPLanes
@@ -490,7 +491,7 @@ func resolverArgs(q plan) []string {
 
 func (q plan) slowDNSArgs(port int) []string {
 	args := resolverArgs(q)
-	if q.SessionMode == tunnelKitMode && !q.DNSQUIC {
+	if q.SessionMode == ragnarDNSMode && !q.DNSQUIC {
 		window := strconv.Itoa(q.KCPWindow)
 		args = append(args, "-kcp-window", window, "-kcp-min-window", window,
 			"-qname-limit", strconv.Itoa(q.QNameLimit))

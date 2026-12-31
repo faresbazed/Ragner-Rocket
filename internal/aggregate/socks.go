@@ -171,15 +171,6 @@ func (s *Server) handle(ctx context.Context, c net.Conn, lanes []Lane, target st
 			return
 		}
 	}
-	if s.LiveLanes != nil {
-		lanes = s.LiveLanes()
-	}
-	if len(lanes) == 0 {
-		if target == "" {
-			reply(c, 5)
-		}
-		return
-	}
 	// Name resolution is tiny but everything waits on it: DNS streams bypass
 	// the per-host gate and rank lanes that are carrying lookups normally.
 	priority := isDNSFlow(addr)
@@ -199,6 +190,17 @@ func (s *Server) handle(ctx context.Context, c net.Conn, lanes []Lane, target st
 	// The 12 s request-parse deadline must not expire while a stream waits in
 	// the per-host queue.
 	_ = c.SetDeadline(time.Time{})
+	// Snapshot only once admitted: queued requests must not wake sessions
+	// or retain dialers that have since reconnected.
+	if s.LiveLanes != nil {
+		lanes = s.LiveLanes()
+	}
+	if len(lanes) == 0 {
+		if target == "" {
+			reply(c, 5)
+		}
+		return
+	}
 	ctx = context.WithValue(ctx, priorityKey{}, priority)
 	// Increment once per application stream, even when other goroutines
 	// are failing over concurrently; never retry after forwarding bytes.
@@ -361,16 +363,17 @@ func dialLanes(ctx context.Context, lanes []Lane, addr string) (net.Conn, int) {
 		conn net.Conn
 		lane int
 	}
-	results := make(chan result, len(lanes))
-	cancels := make([]context.CancelFunc, len(lanes))
+	// Only a direct handoff transfers ownership to the caller. A buffered
+	// channel could strand a successful second dial after a winner returns.
+	results := make(chan result)
 	started, pending := 0, 0
 	start := func() {
 		i := started
 		started++
 		pending++
 		attempt, cancel := context.WithTimeout(overall, 15*time.Second)
-		cancels[i] = cancel
 		go func() {
+			defer cancel()
 			conn, err := lanes[i].Dial(attempt, addr)
 			if err != nil {
 				// Cancelling a hedged attempt after another lane won is not a
@@ -378,12 +381,15 @@ func dialLanes(ctx context.Context, lanes []Lane, addr string) (net.Conn, int) {
 				if !errors.Is(attempt.Err(), context.Canceled) && lanes[i].Failed != nil {
 					lanes[i].Failed()
 				}
-				cancel()
-				results <- result{nil, i}
-				return
+				conn = nil
 			}
-			cancel()
-			results <- result{conn, i}
+			select {
+			case results <- result{conn, i}:
+			case <-overall.Done():
+				if conn != nil {
+					conn.Close()
+				}
+			}
 		}()
 	}
 	start()
@@ -396,22 +402,12 @@ func dialLanes(ctx context.Context, lanes []Lane, addr string) (net.Conn, int) {
 		}
 		select {
 		case <-overall.Done():
-			for _, c := range cancels {
-				if c != nil {
-					c()
-				}
-			}
 			return nil, -1
 		case <-tick:
 			start()
 		case r := <-results:
 			pending--
 			if r.conn != nil {
-				for _, c := range cancels {
-					if c != nil {
-						c()
-					}
-				}
 				return r.conn, r.lane
 			}
 			if pending == 0 && started < len(lanes) {

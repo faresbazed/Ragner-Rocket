@@ -25,7 +25,7 @@ const (
 
 // congestionTracker decides when a single resolver shows sustained queue
 // inflation across lanes. While congested the pool stops waking extra lanes
-// and drops idle-lane keepalives; it restores by itself once RTT recovers.
+// and reduces idle-lane keepalives; it restores by itself once RTT recovers.
 type congestionTracker struct {
 	inflatedSince time.Time
 	calmSince     time.Time

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -81,6 +82,85 @@ func TestHedgedDialSkipsStalledLane(t *testing.T) {
 	if failed != 0 {
 		t.Fatal("cancelling the hedged attempt was reported as a lane failure")
 	}
+}
+
+// A dial can succeed just as cancellation arrives. Only the caller of the
+// winning dial owns its connection; every late success must be closed.
+func TestDialClosesLateSuccess(t *testing.T) {
+	for _, mode := range []string{"hedged", "canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				late, peer := net.Pipe()
+				defer late.Close()
+				defer peer.Close()
+				release := make(chan struct{})
+				lanes := []Lane{{Dial: func(context.Context, string) (net.Conn, error) {
+					<-release
+					return late, nil
+				}}}
+				winner, other := net.Pipe()
+				defer winner.Close()
+				defer other.Close()
+				if mode == "hedged" {
+					lanes = append(lanes, Lane{Dial: func(context.Context, string) (net.Conn, error) { return winner, nil }})
+				} else {
+					time.AfterFunc(time.Second, cancel)
+				}
+				conn, idx := dialLanes(ctx, lanes, "example.invalid:443")
+				close(release)
+				synctest.Wait()
+				peer.SetReadDeadline(time.Now().Add(time.Second))
+				if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+					t.Fatalf("unused connection not closed: %v", err)
+				}
+				if mode == "canceled" {
+					if conn != nil || idx != -1 {
+						t.Fatal("canceled dial returned a connection")
+					}
+					return
+				}
+				if conn != winner || idx != 1 {
+					t.Fatal("expected second lane to win")
+				}
+				if err := conn.SetDeadline(time.Time{}); err != nil {
+					t.Fatalf("winning connection closed: %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestQueuedStreamUsesCurrentLanes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		generation, used := 1, 0
+		s := &Server{HostLimit: 1, LiveLanes: func() []Lane {
+			current := generation
+			return []Lane{{Dial: func(context.Context, string) (net.Conn, error) {
+				used = current
+				return nil, errors.New("end of test")
+			}}}
+		}}
+		release, err := s.gate().acquire(t.Context(), "example.invalid")
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, server := net.Pipe()
+		defer client.Close()
+		go s.handle(t.Context(), server, nil, "")
+		if err := Negotiate(client, "", ""); err != nil {
+			t.Fatal(err)
+		}
+		go connect(client, "example.invalid:443")
+		synctest.Wait() // the request is waiting for its host slot
+		generation++
+		release()
+		synctest.Wait()
+		if used != generation {
+			t.Fatalf("queued dial used generation %d, want %d", used, generation)
+		}
+	})
 }
 
 func TestDialReportsFailedLane(t *testing.T) {
